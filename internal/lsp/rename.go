@@ -3,11 +3,16 @@ package lsp
 import (
 	"encoding/json"
 	"errors"
-	"sort"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
 
 	"github.com/jeduden/mdsmith/internal/index"
+	"github.com/jeduden/mdsmith/internal/linkgraph"
 	"github.com/jeduden/mdsmith/internal/mdtext"
-	"github.com/jeduden/mdsmith/internal/rename"
+	"github.com/jeduden/mdsmith/internal/refactor"
 )
 
 // handlePrepareRename answers textDocument/prepareRename. The
@@ -70,16 +75,16 @@ func (s *Server) prepareRenameAt(source []byte, rel string, pos Position) (prepa
 // isValidRefDefLine reports whether a 1-based source line holds a
 // real reference definition (one goldmark accepted), translating the
 // source-coordinate line into body coordinates so the
-// rename.ValidRefDefBodyLines lookup matches. The validation logic
-// lives in internal/rename so the LSP prepare-rename gate and the
+// refactor.ValidRefDefBodyLines lookup matches. The validation logic
+// lives in internal/refactor so the LSP prepare-rename gate and the
 // rename engine agree on what counts as a real def.
 func isValidRefDefLine(source []byte, line int) bool {
-	body, fmOffset := rename.BodyAndFMOffset(source)
+	body, fmOffset := refactor.BodyAndFMOffset(source)
 	bodyLine := line - fmOffset
 	if bodyLine < 1 {
 		return false
 	}
-	_, ok := rename.ValidRefDefBodyLines(body)[bodyLine]
+	_, ok := refactor.ValidRefDefBodyLines(body)[bodyLine]
 	return ok
 }
 
@@ -88,21 +93,16 @@ func isValidRefDefLine(source []byte, line int) bool {
 // markers excluded; setext headings cover the full text line. The
 // underline of a setext heading is left alone — CommonMark does not
 // require its width to match the text, so the rename never touches
-// it.
+// it. The range comes from refactor.HeadingTextRange, the same
+// function textDocument/rename uses to build its edit, so the popup
+// never highlights a range the rename itself would not replace.
 func headingPrepareRange(source []byte, line int, name string) (prepareRenameResult, bool) {
 	lines := splitLines(source)
 	if line-1 >= len(lines) {
 		return prepareRenameResult{}, false
 	}
 	row := lines[line-1]
-	startCol, endCol, ok := atxHeadingTextByteRange(row)
-	if !ok {
-		// Not an ATX heading — must be the text line of a setext
-		// heading. Cover the full text line, excluding leading and
-		// trailing whitespace so the rename doesn't pad the new
-		// text against indented setext underlines.
-		startCol, endCol = trimmedRange(row)
-	}
+	startCol, endCol := refactor.HeadingTextRange(row)
 	startCh := mdtext.UTF16FromByteOffset(row, startCol)
 	endCh := mdtext.UTF16FromByteOffset(row, endCol)
 	return prepareRenameResult{
@@ -112,104 +112,6 @@ func headingPrepareRange(source []byte, line int, name string) (prepareRenameRes
 		},
 		Placeholder: name,
 	}, true
-}
-
-// atxHeadingTextByteRange returns the byte offsets of the heading
-// text inside an ATX heading line — the run between the opening
-// `#`s (and required following space) and any trailing closing `#`
-// run. Returns false when row is not an ATX heading line.
-//
-// Trailing markers are recognized only when a CommonMark-significant
-// space precedes the run, mirroring goldmark's own ATX parsing
-// behavior. A heading line with no text at all (`### `) returns a
-// zero-width range at the spot where text would begin so the editor
-// inserts there rather than rejecting the rename.
-func atxHeadingTextByteRange(row []byte) (int, int, bool) {
-	textStart, ok := atxHeadingTextStart(row)
-	if !ok {
-		return 0, 0, false
-	}
-	end := trimRightSpace(row, textStart, len(row))
-	end = trimTrailingHashRun(row, textStart, end)
-	// trimTrailingHashRun never erodes past textStart — the bounded
-	// `for k > start` loop and the explicit `k > start` guard before
-	// returning trimRightSpace(row, start, k-1) keep end >= textStart.
-	return textStart, end, true
-}
-
-// atxHeadingTextStart returns the byte offset where a heading's
-// text run begins, or false when row is not an ATX heading line.
-func atxHeadingTextStart(row []byte) (int, bool) {
-	i := skipLeadingSpaces(row, 3)
-	if i >= len(row) || row[i] != '#' {
-		return 0, false
-	}
-	hashStart := i
-	for i < len(row) && row[i] == '#' {
-		i++
-	}
-	level := i - hashStart
-	if level < 1 || level > 6 {
-		return 0, false
-	}
-	// CommonMark requires a space (or end of line) after the markers.
-	// `##foo` is paragraph content even though it starts with `#`.
-	if i < len(row) && row[i] != ' ' && row[i] != '\t' {
-		return 0, false
-	}
-	for i < len(row) && (row[i] == ' ' || row[i] == '\t') {
-		i++
-	}
-	return i, true
-}
-
-// trimTrailingHashRun strips a trailing `#` run that's preceded by
-// whitespace — the optional ATX closing markers. A `#` run with no
-// preceding whitespace is part of the heading text (e.g. `# foo#bar`).
-func trimTrailingHashRun(row []byte, start, end int) int {
-	if end <= start || row[end-1] != '#' {
-		return end
-	}
-	k := end
-	for k > start && row[k-1] == '#' {
-		k--
-	}
-	if k <= start || (row[k-1] != ' ' && row[k-1] != '\t') {
-		return end
-	}
-	return trimRightSpace(row, start, k-1)
-}
-
-// skipLeadingSpaces advances past up to `max` leading space bytes in
-// row and returns the resulting offset.
-func skipLeadingSpaces(row []byte, max int) int {
-	i := 0
-	for i < len(row) && i < max && row[i] == ' ' {
-		i++
-	}
-	return i
-}
-
-// trimRightSpace returns end shrunk past any trailing space/tab
-// bytes in row[start:end].
-func trimRightSpace(row []byte, start, end int) int {
-	for end > start && (row[end-1] == ' ' || row[end-1] == '\t') {
-		end--
-	}
-	return end
-}
-
-// trimmedRange returns the byte offsets of row stripped of leading
-// and trailing horizontal whitespace.
-func trimmedRange(row []byte) (int, int) {
-	start, end := 0, len(row)
-	for start < end && (row[start] == ' ' || row[start] == '\t') {
-		start++
-	}
-	for end > start && (row[end-1] == ' ' || row[end-1] == '\t') {
-		end--
-	}
-	return start, end
 }
 
 // refDefPrepareRange builds the rename range for a `[label]: url`
@@ -224,7 +126,7 @@ func refDefPrepareRange(source []byte, line int, _ string) (prepareRenameResult,
 		return prepareRenameResult{}, false
 	}
 	row := lines[line-1]
-	m := rename.RefDefBracketBytes(row)
+	m := refactor.RefDefBracketBytes(row)
 	if m == nil {
 		return prepareRenameResult{}, false
 	}
@@ -289,7 +191,7 @@ func refUseLabelBytes(row []byte, cursorByte int, label string) (int, int, bool)
 			return start, end, true
 		}
 		// Shortcut `[label]`: this pair's content normalizes to label.
-		if rename.NormalizedLabel(row[pr.open+1:pr.close]) == label {
+		if refactor.NormalizedLabel(row[pr.open+1:pr.close]) == label {
 			return pr.open + 1, pr.close, true
 		}
 	}
@@ -310,10 +212,10 @@ func matchLeadingPair(row []byte, pairs []bracketPair, i int, label string) (int
 	if next.open != pr.close+1 {
 		return 0, 0, false
 	}
-	if rename.NormalizedLabel(row[next.open+1:next.close]) == label {
+	if refactor.NormalizedLabel(row[next.open+1:next.close]) == label {
 		return next.open + 1, next.close, true
 	}
-	if next.close == next.open+1 && rename.NormalizedLabel(row[pr.open+1:pr.close]) == label {
+	if next.close == next.open+1 && refactor.NormalizedLabel(row[pr.open+1:pr.close]) == label {
 		return pr.open + 1, pr.close, true
 	}
 	return 0, 0, false
@@ -333,10 +235,10 @@ func matchTrailingPair(row []byte, pairs []bracketPair, i int, label string) (in
 	if prev.close+1 != pr.open {
 		return 0, 0, false
 	}
-	if pr.close == pr.open+1 && rename.NormalizedLabel(row[prev.open+1:prev.close]) == label {
+	if pr.close == pr.open+1 && refactor.NormalizedLabel(row[prev.open+1:prev.close]) == label {
 		return prev.open + 1, prev.close, true
 	}
-	if rename.NormalizedLabel(row[pr.open+1:pr.close]) == label {
+	if refactor.NormalizedLabel(row[pr.open+1:pr.close]) == label {
 		return pr.open + 1, pr.close, true
 	}
 	return 0, 0, false
@@ -385,7 +287,7 @@ func bracketPairs(row []byte) []bracketPair {
 // WorkspaceEdit that covers every affected file. Heading rename
 // rewrites incoming anchor links across the workspace; link-ref
 // label rename rewrites the def and every use in the same file. The
-// edit computation lives in internal/rename — this handler resolves
+// edit computation lives in internal/refactor — this handler resolves
 // the cursor, delegates, and adapts the neutral edits / typed errors
 // to LSP wire types. Collisions return InvalidParams with
 // renameCollisionData so the client can show a meaningful error
@@ -424,30 +326,117 @@ func (s *Server) handleRename(msg *requestMessage) {
 	}
 }
 
-// lspRenameWorkspace backs the rename engine's Workspace seam with
-// the server's warm index plus open buffers. The index supplies the
-// edge graph; resolveURIAndSource supplies the per-file bytes and
-// the URI the file's edits group under (the client URI for open
-// buffers, the canonical workspace URI otherwise).
+// lspRenameWorkspace backs the rename engine's heading seam
+// (refactor.Workspace) with the server's warm index plus open buffers.
+// The index supplies the edge graph; resolveURIAndSource supplies the
+// per-file bytes and the URI the file's edits group under (the client
+// URI for open buffers, the canonical workspace URI otherwise). A
+// heading rename reads no wikilink index, so this type carries none;
+// a move builds lspMoveWorkspace instead.
 type lspRenameWorkspace struct {
-	s   *Server
-	idx *index.Index
+	refactor.IndexEdges
+	s *Server
 }
 
-// Trivial index pass-through; no dedicated test by design (the
-// rename engine's behavioral tests exercise it through Heading).
-func (w lspRenameWorkspace) IncomingAnchorEdges(file, slug string) []index.Edge {
-	return w.idx.IncomingEdges(file, slug)
+// renameWorkspace returns the heading-rename Workspace over the warm
+// index.
+func (s *Server) renameWorkspace() lspRenameWorkspace {
+	return lspRenameWorkspace{s: s, IndexEdges: refactor.NewIndexEdges(s.ensureIndex())}
 }
 
-// Trivial index pass-through; no dedicated test by design.
-func (w lspRenameWorkspace) Files() []string { return w.idx.Files() }
+// lspMoveWorkspace backs refactor.MoveWorkspace: the heading workspace
+// plus the wikilink index a move reads. Build it only through
+// moveWorkspace, which always sets wikilinks.
+type lspMoveWorkspace struct {
+	lspRenameWorkspace
+	// wikilinks supplies the wikilink index a move reads, read once
+	// per workspace for the root its paths were spelled against.
+	wikilinks func() *linkgraph.WikilinkIndex
+}
+
+// moveWorkspace returns the move Workspace over the warm index, with a
+// wikilink index read lazily, at most once, for root (see
+// moveWikilinkIndex). Every move builds its workspace here, so none
+// lacks the index a move's same-stem guard reads. A caller passes the
+// root it spelled its paths against, so a config reload in between
+// cannot key the index to another directory.
+func (s *Server) moveWorkspace(root string) lspMoveWorkspace {
+	return lspMoveWorkspace{
+		lspRenameWorkspace: s.renameWorkspace(),
+		wikilinks: sync.OnceValue(func() *linkgraph.WikilinkIndex {
+			return s.moveWikilinkIndex(root)
+		}),
+	}
+}
+
+// moveWikilinkIndex returns the wikilink index a move at root reads.
+// Once the server watches files, every create and delete drops the
+// session's cached index, so that index is fresh and is read without
+// a walk (the session walks only when nothing is cached yet). The
+// session answers only for the root it was built at; a move spelled
+// against another root (a config reload in between) walks that root.
+// The client reports changes only under the workspace folder it
+// watches, so a root outside that folder (mdsmith.config pointing
+// elsewhere) walks too. Otherwise the cache may be stale, so root is
+// walked fresh.
+func (s *Server) moveWikilinkIndex(root string) *linkgraph.WikilinkIndex {
+	if s.watchingFiles.Load() && s.watchesRoot(root) {
+		sess, release := s.sessionAt(root)
+		defer release()
+		if sess != nil {
+			return sess.WikilinkIndex()
+		}
+	}
+	return s.walkWikilinks(root)
+}
+
+// watchesRoot reports whether root is the workspace folder the client
+// watches or lies under it, so every file-set change below root reaches
+// the server. Both paths are compared with symlinks resolved (see
+// insideWorkspace): a root reached through a link out of the folder is
+// not watched, since the client's watcher does not follow the link. A
+// server with no workspace folder watches nothing.
+func (s *Server) watchesRoot(root string) bool {
+	s.configMu.RLock()
+	folder := s.rootDir
+	s.configMu.RUnlock()
+	return root != "" && insideWorkspace(folder, root)
+}
+
+// WikilinkIndex implements refactor.MoveWorkspace: the index wikilink
+// resolution reads (`[[stem]]` and typed `[[name.ext]]` alike), over
+// the whole workspace root on disk, or nil when that root is
+// unreadable.
+func (w lspMoveWorkspace) WikilinkIndex() *linkgraph.WikilinkIndex {
+	return w.wikilinks()
+}
+
+// Stat implements refactor.MoveWorkspace: a file under the workspace
+// root of any type is stat'ed, not read, so a move sees an image it
+// never loads (Resolve reads only Markdown). Disk is tried first, so a
+// file open in a buffer still carries its on-disk info; an open buffer
+// with no file on disk is present with none. A directory, a path
+// outside the root, or any path without a root finds no file on disk.
+func (w lspMoveWorkspace) Stat(file string) (fs.FileInfo, bool) {
+	rel := index.NormalizePath(file)
+	_, _, root := w.s.snapshotConfig()
+	if root != "" {
+		abs := filepath.Join(root, filepath.FromSlash(rel))
+		if info, err := os.Stat(abs); err == nil && insideWorkspace(root, abs) {
+			return info, !info.IsDir()
+		}
+	}
+	_, _, ok := w.s.docs.findByPath(func(path string) bool {
+		return index.NormalizePath(workspaceRelative(root, path)) == rel
+	})
+	return nil, ok
+}
 
 func (w lspRenameWorkspace) Resolve(file string) (string, []byte, bool) {
 	return w.s.resolveURIAndSource(file)
 }
 
-// renameHeading adapts rename.Heading to the LSP wire: it delegates
+// renameHeading adapts refactor.Heading to the LSP wire: it delegates
 // the slug-remap / anchor / ref-def-destination computation to the
 // shared engine, then maps the neutral per-key Edit set to a
 // WorkspaceEdit. A no-op rename yields an empty (but non-nil)
@@ -456,16 +445,15 @@ func (s *Server) renameHeading(
 	msg *requestMessage, p renameParams,
 	source []byte, rel string, line int, res index.LocateResult, newName string,
 ) {
-	ws := lspRenameWorkspace{s: s, idx: s.ensureIndex()}
-	changes, err := rename.Heading(ws, p.TextDocument.URI, rel, source, line, res.Name, newName)
+	plan, err := refactor.Heading(s.renameWorkspace(), p.TextDocument.URI, rel, source, line, res.Name, newName)
 	if err != nil {
 		s.writeRenameError(msg.ID, err)
 		return
 	}
-	_ = s.t.writeResponse(msg.ID, &workspaceEdit{Changes: toLSPChanges(changes)})
+	_ = s.t.writeResponse(msg.ID, &workspaceEdit{Changes: toLSPChanges(plan.Edits)})
 }
 
-// renameLinkRef adapts rename.LinkRef to the LSP wire. The engine
+// renameLinkRef adapts refactor.LinkRef to the LSP wire. The engine
 // returns the def + use edits unordered; the handler sorts them
 // bottom-up so a naive client applying them array-order leaves the
 // buffer correct, exactly as the pre-delegation code did.
@@ -473,12 +461,12 @@ func (s *Server) renameLinkRef(
 	msg *requestMessage, p renameParams,
 	source []byte, oldLabel, newName string,
 ) {
-	edits, err := rename.LinkRef(source, oldLabel, newName)
+	plan, err := refactor.LinkRef(p.TextDocument.URI, source, oldLabel, newName)
 	if err != nil {
 		s.writeRenameError(msg.ID, err)
 		return
 	}
-	te := toTextEdits(edits)
+	te := toTextEdits(plan.Edits[p.TextDocument.URI])
 	sortTextEditsBottomUp(te)
 	_ = s.t.writeResponse(msg.ID, &workspaceEdit{
 		Changes: map[string][]textEdit{p.TextDocument.URI: te},
@@ -492,13 +480,13 @@ func (s *Server) renameLinkRef(
 // slug) surfaces its message verbatim — the engine's Error() text
 // is the same string the handler emitted before delegation.
 func (s *Server) writeRenameError(id json.RawMessage, err error) {
-	var hce rename.HeadingCollisionError
+	var hce refactor.HeadingCollisionError
 	if errors.As(err, &hce) {
 		_ = s.t.writeErrorWithData(id, codeInvalidParams,
 			hce.Error(), renameCollisionData{Conflict: hce.Conflict})
 		return
 	}
-	var lce rename.LabelConflictError
+	var lce refactor.LabelConflictError
 	if errors.As(err, &lce) {
 		_ = s.t.writeErrorWithData(id, codeInvalidParams,
 			lce.Error(), renameCollisionData{Conflict: lce.Conflict})
@@ -511,7 +499,7 @@ func (s *Server) writeRenameError(id json.RawMessage, err error) {
 // WorkspaceEdit shape. The returned map is always non-nil; with the
 // omitempty tag on Changes, both nil and empty maps are omitted on the
 // wire, so a no-op rename produces {} on the wire.
-func toLSPChanges(changes map[string][]rename.Edit) map[string][]textEdit {
+func toLSPChanges(changes map[string][]refactor.Edit) map[string][]textEdit {
 	out := make(map[string][]textEdit, len(changes))
 	for key, edits := range changes {
 		out[key] = toTextEdits(edits)
@@ -519,11 +507,11 @@ func toLSPChanges(changes map[string][]rename.Edit) map[string][]textEdit {
 	return out
 }
 
-// toTextEdits copies neutral rename.Edit values into LSP textEdits.
-// rename.Edit's Range is line + UTF-16 character, the same shape as
+// toTextEdits copies neutral refactor.Edit values into LSP textEdits.
+// refactor.Edit's Range is line + UTF-16 character, the same shape as
 // the LSP textEdit, so the conversion is a field copy and the wire
 // coordinates cannot drift.
-func toTextEdits(edits []rename.Edit) []textEdit {
+func toTextEdits(edits []refactor.Edit) []textEdit {
 	out := make([]textEdit, len(edits))
 	for i, e := range edits {
 		out[i] = textEdit{
@@ -541,16 +529,19 @@ func toTextEdits(edits []rename.Edit) []textEdit {
 // client applying them sequentially in array order doesn't shift
 // the offsets a later edit relies on. The LSP spec only forbids
 // overlap; it doesn't pin application order, and naive clients walk
-// the array top-to-bottom. rename.Heading already sorts its result
+// the array top-to-bottom. refactor.Heading already sorts its result
 // this way internally; link-ref edits are sorted here so both paths
-// emit the same bottom-up order.
+// emit the same bottom-up order — via the same comparator:
+// refactor.ComparePositionsBottomUp, shared instead of duplicated. The
+// conversion to refactor.Position is a zero-cost reinterpretation:
+// both types have identical fields (Go ignores struct tags for
+// convertibility), so this isn't a copy of anything but the two ints.
+// If the two Position types ever diverge, this conversion stops
+// compiling — a build failure here, not a silent runtime mismatch.
 func sortTextEditsBottomUp(edits []textEdit) {
-	sort.SliceStable(edits, func(i, j int) bool {
-		a, b := edits[i].Range.Start, edits[j].Range.Start
-		if a.Line != b.Line {
-			return a.Line > b.Line
-		}
-		return a.Character > b.Character
+	slices.SortStableFunc(edits, func(a, b textEdit) int {
+		return refactor.ComparePositionsBottomUp(
+			refactor.Position(a.Range.Start), refactor.Position(b.Range.Start))
 	})
 }
 
@@ -568,15 +559,10 @@ func sortTextEditsBottomUp(edits []textEdit) {
 func (s *Server) resolveURIAndSource(rel string) (string, []byte, bool) {
 	rel = index.NormalizePath(rel)
 	_, _, root := s.snapshotConfig()
-	for _, openURI := range s.docs.openURIs() {
-		// Combine the lookup and the path check into one
-		// short-circuit so a concurrent didClose between
-		// openURIs() and get() can't nil-deref doc, without
-		// a separate uncoverable `if !found` branch.
-		if doc, ok := s.docs.get(openURI); ok &&
-			index.NormalizePath(workspaceRelative(root, doc.path)) == rel {
-			return openURI, doc.text, true
-		}
+	if uri, doc, ok := s.docs.findByPath(func(path string) bool {
+		return index.NormalizePath(workspaceRelative(root, path)) == rel
+	}); ok {
+		return uri, doc.text, true
 	}
 	uri := s.workspaceURI(rel)
 	if uri == "" {

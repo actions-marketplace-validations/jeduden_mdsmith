@@ -3,6 +3,7 @@ package linkgraph
 import (
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"testing"
 	"testing/fstest"
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/jeduden/mdsmith/internal/lint"
+	"github.com/jeduden/mdsmith/internal/runcache"
 )
 
 func TestExtractWikiLinks_NilFileReturnsNil(t *testing.T) {
@@ -54,7 +56,7 @@ func TestWikilinkIndexFor_CachedAcrossCallers(t *testing.T) {
 	// MDS027 takes this branch via the engine's RunCache so a
 	// workspace walked for host file A serves host file B too.
 	mfs := fstest.MapFS{"page.md": &fstest.MapFile{Data: []byte{}}}
-	cache := lint.NewRunCache()
+	cache := runcache.New()
 	a := linkgraphWikilinkIndexFor(cache, "/root", mfs)
 	b := linkgraphWikilinkIndexFor(cache, "/root", mfs)
 	require.NotNil(t, a)
@@ -63,7 +65,7 @@ func TestWikilinkIndexFor_CachedAcrossCallers(t *testing.T) {
 
 // linkgraphWikilinkIndexFor is a thin alias so the test reads
 // naturally as a unit test of the package-local helper.
-func linkgraphWikilinkIndexFor(cache *lint.RunCache, key string, root fs.FS) *WikilinkIndex {
+func linkgraphWikilinkIndexFor(cache *runcache.Cache, key string, root fs.FS) *WikilinkIndex {
 	return WikilinkIndexFor(cache, key, root)
 }
 
@@ -184,7 +186,11 @@ func TestWikilinkIndex_ResolveSemantics(t *testing.T) {
 		{"drive rejected", "C:/Windows/notes.md", "", false},
 		{"UNC rejected", "//host/share/notes.md", "", false},
 		{"absolute rejected", "/notes.md", "", false},
+		{"padded absolute rejected", " /notes.md", "", false},
+		{"backslash root-relative rejected", `\notes.md`, "", false},
+		{"backslash UNC rejected", `\\host\share\notes.md`, "", false},
 		{"empty rejected", "", "", false},
+		{"dot rejected", "./", "", false},
 		{"nil index", "notes", "", false},
 	}
 	for _, tc := range cases {
@@ -626,4 +632,349 @@ func TestResolveWikiLink_OnDiskFS(t *testing.T) {
 // body.
 func openDirFS(dir string) (fs.FS, error) {
 	return os.DirFS(dir), nil
+}
+
+func TestInCodeSpan_ManySpans(t *testing.T) {
+	// 1000 ordered, disjoint spans: [10i, 10i+4).
+	spans := make([]byteRange, 0, 1000)
+	for i := 0; i < 1000; i++ {
+		spans = append(spans, byteRange{start: 10 * i, end: 10*i + 4})
+	}
+	for i := 0; i < 1000; i++ {
+		assert.True(t, inCodeSpan(spans, 10*i), "start of span %d", i)
+		assert.True(t, inCodeSpan(spans, 10*i+3), "last byte of span %d", i)
+		assert.False(t, inCodeSpan(spans, 10*i+4), "end of span %d is exclusive", i)
+		assert.False(t, inCodeSpan(spans, 10*i+9), "gap after span %d", i)
+	}
+	assert.False(t, inCodeSpan(spans, -1))
+	assert.False(t, inCodeSpan(spans, 20000))
+	assert.False(t, inCodeSpan([]byteRange{{start: 5, end: 5}}, 5), "zero-width span is empty")
+}
+
+func BenchmarkInCodeSpan(b *testing.B) {
+	spans := make([]byteRange, 0, 2000)
+	for i := 0; i < 2000; i++ {
+		spans = append(spans, byteRange{start: 10 * i, end: 10*i + 4})
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		for i := 0; i < 2000; i++ {
+			inCodeSpan(spans, 10*i+7)
+		}
+	}
+}
+
+// inCodeSpan binary-searches, so collectCodeSpanRanges must return
+// sorted, disjoint spans for real parsed documents.
+func TestCollectCodeSpanRanges_SortedDisjoint(t *testing.T) {
+	src := "`a` text [[x]] ``b`` and\n\n- item `c`\n\n> quote `d` `e`\n\n[^1]: note `f`\n\nText[^1] `g`\n"
+	f, err := lint.NewFile("t.md", []byte(src))
+	require.NoError(t, err)
+	spans := collectCodeSpanRanges(f)
+	require.NotEmpty(t, spans)
+	for i := 1; i < len(spans); i++ {
+		assert.LessOrEqual(t, spans[i-1].end, spans[i].start, "span %d overlaps or precedes span %d", i, i-1)
+	}
+}
+
+func TestWikilinkIndex_StemAndNamePaths(t *testing.T) {
+	idx := NewWikilinkIndex(fstest.MapFS{
+		"docs/Guide.md":                 {},
+		"archive/guide.md":              {},
+		"node_modules/pkg/guide.md":     {},
+		"img/logo.png":                  {},
+		"logo.png":                      {},
+		"a/guide.mdx":                   {},
+		"notes/license":                 {},
+		".git/hooks/guide.md":           {},
+		"docs/nested/deep/different.md": {},
+	})
+	require.NotNil(t, idx)
+	assert.Equal(t, []string{"archive/guide.md", "docs/Guide.md"}, idx.StemPaths("guide"))
+	assert.Equal(t, []string{"logo.png", "img/logo.png"}, idx.NamePaths("logo.png"))
+	assert.Equal(t, []string{"a/guide.mdx"}, idx.NamePaths("guide.mdx"))
+	assert.Empty(t, idx.StemPaths("license"), "an extensionless file has no stem key")
+	assert.Empty(t, idx.StemPaths("missing"))
+	assert.Empty(t, idx.NamePaths("missing"))
+}
+
+// TestWikilinkIndexed locks that WikilinkIndexed answers the walk's own
+// skip rule: a file under `.git` or `node_modules` at any depth is not
+// indexed, and a file merely named like one is.
+func TestWikilinkIndexed(t *testing.T) {
+	for p, want := range map[string]bool{
+		"guide.md":                  true,
+		"docs/guide.md":             true,
+		"node_modules":              true,
+		"docs/node_modules.md":      true,
+		"node_modules/pkg/guide.md": false,
+		"docs/node_modules/x.md":    false,
+		".git/guide.md":             false,
+		"a/b/.git/c/guide.md":       false,
+	} {
+		assert.Equal(t, want, WikilinkIndexed(p), p)
+		fsys := fstest.MapFS{p: {}}
+		assert.Equal(t, want, len(NewWikilinkIndex(fsys).NamePaths(FileNameKey(path.Base(p)))) == 1,
+			"%s: the walk agrees", p)
+	}
+}
+
+func TestWikilinkIndex_PathsNilReceiver(t *testing.T) {
+	var idx *WikilinkIndex
+	assert.Empty(t, idx.StemPaths("a"))
+	assert.Empty(t, idx.NamePaths("a.md"))
+}
+
+// TestWikilinkKeyAt_Span locks the base span WikilinkKeyAt returns:
+// the last segment of the trimmed target, with `\` read as `/`, outside
+// any folder prefix, anchor, alias, or table-cell `\|` escape.
+func TestWikilinkKeyAt_Span(t *testing.T) {
+	t.Run("not a wikilink returns false", func(t *testing.T) {
+		_, _, _, _, ok := WikilinkKeyAt([]byte("[x](y)"), 0)
+		assert.False(t, ok)
+	})
+	t.Run("out-of-range bracket start returns false", func(t *testing.T) {
+		_, _, _, _, ok := WikilinkKeyAt([]byte("[["), 0)
+		assert.False(t, ok)
+		_, _, _, _, ok = WikilinkKeyAt([]byte("[[a]]"), -1)
+		assert.False(t, ok)
+		_, _, _, _, ok = WikilinkKeyAt([]byte("[[a]]"), 9)
+		assert.False(t, ok)
+	})
+	t.Run("a link that starts later is not read", func(t *testing.T) {
+		_, _, _, _, ok := WikilinkKeyAt([]byte("x [[a]]"), 0)
+		assert.False(t, ok)
+	})
+	t.Run("empty target returns false", func(t *testing.T) {
+		_, _, _, _, ok := WikilinkKeyAt([]byte("[[#frag]]"), 0)
+		assert.False(t, ok)
+	})
+	t.Run("offsets are relative to the row", func(t *testing.T) {
+		row := []byte("see ![[folder/Page#f|alias]] now")
+		_, _, s, e, ok := WikilinkKeyAt(row, 5)
+		require.True(t, ok)
+		assert.Equal(t, "Page", string(row[s:e]))
+	})
+	// The resolver turns `\` into `/` and reads path.Base of the
+	// trimmed target, so the span is the last segment the same way.
+	for row, want := range map[string]string{
+		`[[docs\Page]]`:        "Page",
+		`[[Page\|alias]]`:      "Page",
+		"[[docs/Page/ ]]":      "Page",
+		`[[docs\Page\#f|a]]`:   "Page",
+		"[[ Page ]]":           "Page",
+		"[[x/Page.md#f]]":      "Page.md",
+		`[[a\b/c\Page.md|al]]`: "Page.md",
+		"[[x/ guide]]":         " guide",
+		"[[api /]]":            "api ",
+	} {
+		t.Run(row, func(t *testing.T) {
+			_, _, s, e, ok := WikilinkKeyAt([]byte(row), 0)
+			require.True(t, ok)
+			assert.Equal(t, want, row[s:e])
+		})
+	}
+	for _, row := range []string{`[[/\ ]]`, "[[/abs]]", "[[../up]]", "[[C:\\x]]"} {
+		t.Run("unresolvable "+row, func(t *testing.T) {
+			_, _, _, _, ok := WikilinkKeyAt([]byte(row), 0)
+			assert.False(t, ok)
+		})
+	}
+}
+
+// TestNewWikilinkIndexFromPaths locks that an index built from a path
+// list keys and orders files the way the walk does, skipping `.git`
+// and `node_modules`.
+func TestNewWikilinkIndexFromPaths(t *testing.T) {
+	paths := []string{"docs/guide.md", "guide.md", "img/Logo.PNG", "node_modules/p/guide.md", ".git/x.md"}
+	fsys := fstest.MapFS{}
+	for _, p := range paths {
+		fsys[p] = &fstest.MapFile{}
+	}
+	walked := NewWikilinkIndex(fsys)
+	listed := NewWikilinkIndexFromPaths(paths)
+	assert.Equal(t, []string{"guide.md", "docs/guide.md"}, listed.StemPaths("guide"))
+	assert.Equal(t, walked.StemPaths("guide"), listed.StemPaths("guide"))
+	assert.Equal(t, walked.NamePaths("logo.png"), listed.NamePaths("logo.png"))
+	assert.Empty(t, listed.StemPaths("x"))
+}
+
+// TestWikilinkKeyAt_Stem locks the stem key read at a `[[` column:
+// folder, anchor, alias, casing, and outer spaces do not change it (a
+// space before a trailing slash stays, as the index keys it). A typed
+// name reads in the name space, and a refused target or a column with
+// no wikilink returns ok=false.
+func TestWikilinkKeyAt_Stem(t *testing.T) {
+	for row, want := range map[string]string{
+		"[[docs/Guide#a|G]]": "guide",
+		"[[guide.md]]":       "guide",
+		"[[ Guide ]]":        "guide",
+		"[[Guide /]]":        "guide ",
+	} {
+		got, stem, _, _, ok := WikilinkKeyAt([]byte(row), 0)
+		assert.True(t, ok, row)
+		assert.True(t, stem, row)
+		assert.Equal(t, want, got, row)
+	}
+	_, stem, _, _, ok := WikilinkKeyAt([]byte("[[logo.png]]"), 0)
+	assert.True(t, ok)
+	assert.False(t, stem)
+	for _, row := range []string{"[[../x]]", "x [[a]]", "[["} {
+		_, _, _, _, ok := WikilinkKeyAt([]byte(row), 0)
+		assert.False(t, ok, row)
+	}
+}
+
+// TestWikilinkIndex_Moved locks that Moved returns the index as it
+// reads once every listed move has run: each source leaves its stem and
+// name keys, each non-empty destination joins its own in resolver
+// order, a destination already present is held once, an empty
+// destination only removes, and the receiver is left unchanged.
+func TestWikilinkIndex_Moved(t *testing.T) {
+	idx := NewWikilinkIndexFromPaths([]string{"x/a.md", "y/b.md", "x/c.md", "img/a.png", "gone.md"})
+	moved := idx.Moved(map[string]string{
+		"x/a.md":  "y/c.md",
+		"y/b.md":  "b/c.md",
+		"x/c.md":  "x/c.md",
+		"gone.md": "",
+		"nope.md": "node_modules/c.md",
+	})
+	assert.Empty(t, moved.StemPaths("a"))
+	assert.Empty(t, moved.StemPaths("b"))
+	assert.Empty(t, moved.StemPaths("gone"))
+	assert.Equal(t, []string{"b/c.md", "x/c.md", "y/c.md"}, moved.StemPaths("c"))
+	assert.Equal(t, []string{"b/c.md", "x/c.md", "y/c.md"}, moved.NamePaths("c.md"))
+	assert.Equal(t, []string{"img/a.png"}, moved.NamePaths("a.png"))
+	assert.Equal(t, []string{"x/a.md"}, idx.StemPaths("a"), "receiver unchanged")
+	assert.Equal(t, []string{"x/c.md"}, idx.StemPaths("c"), "receiver unchanged")
+	assert.Equal(t, []string{"w/new.md"}, idx.Moved(map[string]string{"nope.md": "w/new.md"}).StemPaths("new"),
+		"a source idx lacks still lands at its destination")
+	assert.Nil(t, (*WikilinkIndex)(nil).Moved(map[string]string{"a.md": "b.md"}))
+}
+
+func TestAppendIf(t *testing.T) {
+	assert.Equal(t, []string{"a", "b"}, appendIf([]string{"a"}, "b", true))
+	assert.Equal(t, []string{"a"}, appendIf([]string{"a"}, "b", false))
+	assert.Nil(t, appendIf(nil, "b", false))
+}
+
+// TestMovedPaths locks that one key's holders lose every source and
+// gain each joining destination once, in resolver order.
+func TestMovedPaths(t *testing.T) {
+	moves := map[string]string{"x/a.md": "b/a.md", "y/a.md": "b/a.md"}
+	got := movedPaths([]string{"a.md", "x/a.md", "y/a.md"}, moves, []string{"b/a.md", "b/a.md", "a.md"})
+	assert.Equal(t, []string{"a.md", "b/a.md"}, got)
+}
+
+// TestWikilinkIndex_MovedSharesUntouchedKeys locks that Moved costs
+// what the moves touch, not the workspace: a key no move touches is
+// read from the receiver, Resolve reads through the overlay, and a
+// Moved index can be moved again.
+func TestWikilinkIndex_MovedSharesUntouchedKeys(t *testing.T) {
+	idx := NewWikilinkIndexFromPaths([]string{"x/a.md", "z.md", "img/z.png"})
+	moved := idx.Moved(map[string]string{"x/a.md": "b.md"})
+	require.NotEmpty(t, moved.StemPaths("z"))
+	assert.Same(t, &idx.StemPaths("z")[0], &moved.StemPaths("z")[0])
+	assert.Same(t, &idx.NamePaths("z.png")[0], &moved.NamePaths("z.png")[0])
+	got, ok := moved.Resolve("b")
+	assert.True(t, ok)
+	assert.Equal(t, "b.md", got)
+	_, ok = moved.Resolve("a")
+	assert.False(t, ok)
+	got, ok = moved.Resolve("z.png")
+	assert.True(t, ok)
+	assert.Equal(t, "img/z.png", got)
+	again := moved.Moved(map[string]string{"b.md": "", "z.md": "q/z.md"})
+	assert.Empty(t, again.StemPaths("b"))
+	assert.Equal(t, []string{"q/z.md"}, again.StemPaths("z"))
+	assert.Equal(t, []string{"img/z.png"}, again.NamePaths("z.png"))
+}
+
+// TestWikilinkKey locks the one-pass key read: a bare or Markdown
+// target keys by stem, a typed one by exact name (its lowercased
+// basename, extension and all), each lowercased, and a refused target
+// or an empty stem has no key.
+func TestWikilinkKey(t *testing.T) {
+	for target, want := range map[string]struct {
+		key  string
+		stem bool
+	}{
+		"Page":             {"page", true},
+		"docs/Notes.md":    {"notes", true},
+		"x.markdown":       {"x", true},
+		"img/Logo.PNG":     {"logo.png", false},
+		`a\b\Guide.mdx `:   {"guide.mdx", false},
+		"x.png.markdown":   {"x.png", true},
+		"folder/x.tar.gz":  {"x.tar.gz", false},
+		"folder\\x.tar.gz": {"x.tar.gz", false},
+		"folder/x.png/":    {"x.png", false},
+		"v1.3":             {"v1.3", false},
+		"folder/API":       {"api", true},
+		"MyDoc":            {"mydoc", true},
+	} {
+		key, stem, ok := WikilinkKey(target)
+		require.True(t, ok, target)
+		assert.Equal(t, want.key, key, target)
+		assert.Equal(t, want.stem, stem, target)
+	}
+	for _, target := range []string{
+		"", "  ", ".md", "../x.png", "../secret", "/x.md", "/x.png", " /etc/passwd",
+		`\notes`, `\\host\share\notes`, `C:\x.png`, `C:\notes`,
+	} {
+		key, stem, ok := WikilinkKey(target)
+		assert.False(t, ok, target)
+		assert.False(t, stem, target)
+		assert.Empty(t, key, target)
+	}
+}
+
+// TestWikilinkKeyAt locks the key, key space, and base span read at a
+// `[[` column: a bare or Markdown target keys by stem, a typed one by
+// exact name, and a refused target or a column with no wikilink
+// returns ok=false.
+func TestWikilinkKeyAt(t *testing.T) {
+	type want struct {
+		key  string
+		stem bool
+		span string
+	}
+	for row, w := range map[string]want{
+		"[[docs/Guide.md#a|G]]": {"guide", true, "Guide.md"},
+		"[[ logo ]]":            {"logo", true, "logo"},
+		"[[img/Logo.PNG#a|G]]":  {"logo.png", false, "Logo.PNG"},
+		"![[ x.png ]]":          {"x.png", false, "x.png"},
+		`[[a\b.png\|alias]]`:    {"b.png", false, "b.png"},
+	} {
+		at := 0
+		if row[0] == '!' {
+			at = 1
+		}
+		key, stem, s, e, ok := WikilinkKeyAt([]byte(row), at)
+		require.True(t, ok, row)
+		assert.Equal(t, w.key, key, row)
+		assert.Equal(t, w.stem, stem, row)
+		assert.Equal(t, w.span, row[s:e], row)
+	}
+	for _, row := range []string{"[[#frag]]", "[[../x.png]]", "x [[a.png]]", "[[", "[x](y)"} {
+		_, _, _, _, ok := WikilinkKeyAt([]byte(row), 0)
+		assert.False(t, ok, row)
+	}
+	for _, at := range []int{-1, 9} {
+		_, _, _, _, ok := WikilinkKeyAt([]byte("[[a]]"), at)
+		assert.False(t, ok, at)
+	}
+}
+
+// TestWikilinkBaseSpan locks the span of the last trimmed segment of a
+// raw target, with `\` read as `/` and trailing separators dropped.
+func TestWikilinkBaseSpan(t *testing.T) {
+	for raw, want := range map[string]string{
+		"a/b.png":    "b.png",
+		` a\b.png `:  "b.png",
+		"x/ y.png//": " y.png",
+		"plain":      "plain",
+	} {
+		lo, hi := wikilinkBaseSpan([]byte(raw))
+		assert.Equal(t, want, raw[lo:hi], raw)
+	}
 }

@@ -87,6 +87,16 @@ func (s *Session) ResolveFile(uri string, fmKinds []string, fmFields map[string]
 slice. That keeps the LSP's own diagnostic partitioning and error
 surfacing, consistent with the batch ops above.
 
+The LSP's file-move guard reads the session's cached wikilink index.
+`WikilinkIndex` returns the index MDS027 built, or walks the root on
+disk once. `InvalidateWikilinks` drops it when a watched file is
+created or deleted:
+
+```go
+func (s *Session) WikilinkIndex() *linkgraph.WikilinkIndex
+func (s *Session) InvalidateWikilinks()
+```
+
 Introspection and lifecycle round out the surface:
 
 ```go
@@ -141,7 +151,10 @@ live buffer rather than the last saved file. Only content is overlaid —
 open buffers still exist on disk, so globbing and directory walks defer
 to disk, and the `fs.FS` view clones only the small open-buffer map per
 lint pass, never the corpus. That keeps a per-keystroke `CheckVersion`
-off any `O(corpus)` snapshot cost.
+off any `O(corpus)` snapshot cost. Its disk view is one cached
+`os.Root`, which `Close()` releases. The LSP calls it, with the
+session's `Dispose()`, when it replaces a session after a config
+reload and the last lint holding the old one returns.
 
 `MemWorkspace.Glob` is a linear key filter. The lint hot loop must not
 call it per file; a benchmark fixture asserts no per-file `Glob` under
@@ -158,27 +171,34 @@ compiled source is taken as-is.
 ## Open namespace and capabilities
 
 `Session.Capabilities()` returns the method names this build supports.
-An example is `["check", "fix", "kinds"]`. JS mirrors it as
-`session.capabilities()`. A caller feature-detects with
-`capabilities().includes("extract")` before calling a method.
+An example is `["check", "fix", "kinds", "rename", "move"]`. JS mirrors
+it as `session.capabilities()`. A caller feature-detects with
+`capabilities().includes("move")` before calling a method.
 
 The list holds method names, never rule IDs. Future plans add methods
-such as `extract`, `query`, `deps`, `rename`, `hover`, and `completion`
-to both sides without rearranging the existing methods. Each new method
-declares itself once on Go's `Session` and once on the proxied JS
-session — there is no central registry.
+such as `extract`, `query`, `deps`, `hover`, and `completion` to both
+sides without rearranging the existing methods. Each new method declares
+itself once on Go's `Session` and once on the proxied JS session — there
+is no central registry.
 
-`Capabilities()` advertises only the mirrored single-file surface
-(`check`, `fix`, `kinds`). The native-only batch ops (`checkPaths`,
-`fixPaths`) are left off, because a JS host can never call them. A
-native test ties the JS proxy method set to the Go `Session` method set
-minus an explicit native-only allowlist. A new *mirrored* method added
-on one side but not the other fails the build. A new native-only batch
-method is allowed once it joins that allowlist.
+`Capabilities()` advertises the mirrored single-file surface (`check`,
+`fix`, `kinds`) plus the refactor pair (`rename`, `move`). Each returns
+a neutral `RefactorPlan`: text edits keyed by workspace-relative file,
+plus an optional `move`. The engine touches no files. The host applies
+the edits and performs any move itself — a WASM host through its own
+API, since `git mv` is unavailable under `GOOS=js`.
+
+The native-only batch ops (`checkPaths`, `fixPaths`) are left off,
+because a JS host can never call them. A native test ties the JS proxy
+method set to the Go `Session` method set minus an explicit native-only
+allowlist. A new *mirrored* method added on one side but not the other
+fails the build. A new native-only batch method is allowed once it joins
+that allowlist.
 
 ## Caching
 
-The session owns four caches, all session-scoped:
+The session owns four caches, all session-scoped, plus the disk
+roots it lends:
 
 - **Check results.** One entry per URI, holding the last
   `(content-hash, diagnostics)` pair. The next `Check` on the same URI
@@ -195,6 +215,11 @@ The session owns four caches, all session-scoped:
 - **Compiled config.** Built once at `NewSession`. A config change
   needs `Dispose()` plus a new `NewSession`; there is no in-place
   reconfigure.
+- **Disk roots.** On disk, a session opens one `os.Root` view of
+  its root, which also serves as an `OSWorkspace`'s file view, and
+  lends it to every operation, since a parsed file it caches keeps
+  its root past the call. `Dispose()` closes it and drops those
+  cached files.
 
 `Invalidate(uri)` signals that `uri` changed. With a `content` argument
 it rewrites that file through the workspace's mutable overlay, so the
@@ -222,14 +247,17 @@ interface Session {
   check(uri: string, src: string): Promise<Diagnostic[]>;
   fix(uri: string, src: string): Promise<FixResult>;
   kinds(uri: string): Promise<KindResolution>;
+  rename(uri: string, src: string, as: string, oldName: string,
+    newName: string): Promise<Plan>;
+  move(src: string, dst: string): Promise<Plan>;
   capabilities(): string[];
   invalidate(uri: string, content?: string): void;
   dispose(): void;
 }
 
 interface SessionOptions {
-  workspace: Record<string, string>;
-  configYAML: string;
+  workspace?: Record<string, string>;
+  configYAML?: string;
 }
 ```
 
@@ -239,6 +267,198 @@ becomes a Go `ConfigSource` exactly as the `-c` flag's text does.
 `createSession` returns a `Promise` because `WebAssembly.instantiate`
 is async, and any Go method returning `(T, error)` maps to a
 `Promise<T>` that rejects with `new Error(msg)`.
+
+Some outcomes are not failures. A rename to the symbol's own text,
+or to the text a heading already renders as, has no effect. In Go,
+`Session.Rename` then returns an error that matches
+`mdsmith.ErrNothingToRename` under `errors.Is`. In JS, the
+rejected `Error` has `code` set to `"nothing-to-rename"`, the value of
+`mdsmith.ErrorCode(err)`. A host can check the code and ignore the
+no-op without reading the message. Other errors leave `code` unset.
+
+No session registers a function of its own. The method functions
+are shared by all sessions and registered once. Each method on a
+session object is a `bind` of one of them with a session id, so the
+binding is collected once that method is unreachable. A method taken
+off the object, such as `const { check } = session`, keeps its
+binding after the object is gone.
+
+The session object also has a non-enumerable, read-only own `then`
+property set to `undefined`. It is not in `Object.keys`, and it cannot
+be reassigned or deleted. It stops the Promise resolve in
+`createSession` from reading a `then` that a page defined on
+`Object.prototype`, which would reject the create and strand the
+session. The `mdsmith` global has the same `then`, so a host whose
+async engine load returns it, as the Obsidian plugin's does, never
+rejects that load and starts a second Go runtime. The Obsidian plugin's
+runtime object, which its async `createRuntime` returns, carries the
+same `then` for the same reason. The plugin adds it through an
+`Object.defineProperty` captured when its module loads.
+
+The engine adds each method with `Object.defineProperty`, not by
+assignment. So an accessor or a read-only value of the same name on
+`Object.prototype` neither receives the method nor leaves the session
+without it. Each method stays writable, enumerable, and configurable.
+
+Each session also has a token object. `dispose` is bound to it, and a
+private `WeakMap` maps every other method to it, so the token lives
+while any method does and no call but `dispose()` carries it. A
+`FinalizationRegistry` watches the token without keeping it alive.
+Once the object and every method taken off it are collected, the
+registry queues the session's id. The next engine call, to
+`createSession` or any session method, disposes each queued id. So a
+host that drops a session without `dispose()` still frees the Go
+session.
+
+That is a fallback: the Go and JS garbage collectors decide when it
+runs, so call `dispose()` when you are done with a session to free its
+caches and workspace at once. The queue is a native array push, not a
+Go function, so a garbage collection never calls into Go. After the Go
+program exits, a collected session raises no error in the host.
+
+Go holds the session's JS values until its own collector runs. On
+WebAssembly that happens only as the Go heap grows, so an engine that
+is no longer called can keep a dropped session for good. The TinyGo
+build never releases a JS value that Go has held, so there the token
+is never collected and only `dispose()` frees a session. A host with
+no `FinalizationRegistry`, or one the engine cannot build or bind,
+still loads the standard Go build. It has no fallback either, and only
+`dispose()` frees a session.
+
+`dispose()` drops the id and cancels the registry entry, so the
+disposed session's caches and workspace can be freed, and a
+create/dispose loop holds a fixed number of registered functions and
+registry entries. Each method keeps its shape afterwards:
+`check`, `fix`, `kinds`, `rename`, and `move` return a `Promise` that
+rejects with `Error("session disposed")`.
+`capabilities()` returns `[]`, and `invalidate()` and a second
+`dispose()` do nothing.
+
+These hold through every reference, because the shared function looks
+the id up on each call. Three cases reach the same disposed path. One
+is a method taken before `dispose()`, such as
+`const { check } = session` or `const d = session.dispose`. Another is
+a session object frozen with `Object.freeze(session)`. The last is a
+method made read-only with
+`Object.defineProperty(session, "check", { writable: false })`. None
+of them logs "call to released function".
+
+Each id is a counter passed through a 10-round Feistel permutation
+whose round function is AES-128 under a key drawn at random when the
+engine loads. The ids span 2^53 values in both the standard Go and
+the TinyGo build. So a script that reaches a raw shared function
+cannot find a session by trying 0, 1, 2, and so on, or by stepping
+from an id it knows. Ids it sees after a `Reflect.apply` patch do not
+predict the ids handed out before it, short of breaking AES. The
+permutation never maps two counter values to the same id, so no id
+is handed out twice. A method kept from a disposed session never
+reaches a later one.
+
+The engine also binds through a `bind` captured at load, so a later
+patch of `Function.prototype.bind` or `call` never sees a raw shared
+function. It adds the session's own `then` through an
+`Object.defineProperty` captured at load as well, with a frozen
+descriptor. It builds the session object from an `Object` captured
+at load. A later patch of `Object.defineProperty` or of the global
+`Object` neither skips that property nor sees the session object. The
+workspace check and its key listing use `Object.keys` and
+`Object.prototype.toString` captured at load too, so a later patch of
+either never sees the workspace. A capture that throws at load, such
+as one through an `Object.freeze` patched to throw, does not stop the
+engine from loading: every `createSession` then rejects, and no
+session is left registered.
+
+All of this is hardening, not a privilege boundary. A `bind` or
+`call` patched before the engine loads sees each raw shared function
+and the id of every session. An `Object` or `Object.defineProperty`
+patched before load sees every session object, and such an `Object`
+builds each session object and token, so it can hand back one whose
+`then` throws. `wasm_exec.js` looks up `Reflect.apply` on every
+Go-to-JS call, so a patched `Reflect.apply` sees the same for each
+session created while the patch is in place, and every session object
+the engine resolves. It looks up `Reflect.construct`
+on every object Go builds, so a patched `Reflect.construct` sees or
+replaces each session object created while the patch is in place.
+
+Go also reads the arguments of each call into a method through
+`Reflect.get`, the bound id first. So a patched `Reflect.get` sees the
+id of each session whose method is called while the patch is in place.
+
+A random id or a token object crosses those calls too, so the engine
+does not try to hide it. The keyed id shields only a session that is
+neither created nor called while such a patch is in place.
+
+An argument of the wrong type, a `BigInt` included, makes an async
+method reject and `invalidate()` do nothing. So does an options object
+that throws when `createSession` inspects it, such as a revoked
+`Proxy`. In the standard Go build this does not stop the Go runtime,
+so other sessions keep working. Two cases still stop it. One is a
+getter or `Proxy` `get` trap on the options object that throws, because
+`wasm_exec.js` does not catch an exception from a property read. The
+other is a `BigInt` passed to the TinyGo build, because TinyGo does not
+implement `recover()` on WebAssembly.
+
+A script that replaces `Promise`, `Reflect.construct`, or
+`Reflect.apply` can make the engine's own JS calls throw. Go cannot
+throw to a caller, so one failed call ends only itself. A `Promise`
+that throws, is not a constructor, or returns without running its
+executor makes `createSession` and each async method return
+`undefined`. A `Promise` that passes the executor no `reject`, or a
+`reject` that throws, returns an object that never settles when the
+call fails, because the engine has no working callback left to settle
+it. A missing or throwing `resolve` turns a success into a rejection.
+
+A `resolve` that throws during `createSession` disposes the session
+it was passed, and the create rejects with that error. A `Promise`
+that throws after it ran the executor disposes every session the
+create registered, so none stays registered.
+
+`createSession` and each async method register no callback of their
+own. `syscall/js` stores a callback in the Go runtime's func table,
+then builds its JS wrapper through `Reflect.apply`. A patched
+`Reflect.apply`, `Reflect.get`, or `_makeFuncWrapper` that throws there
+would strand the table entry, and nothing could free it. So the engine
+registers one Promise executor at load and builds every Promise with
+it. Each call waits on a Go-side stack until the `Promise` constructor
+runs the shared executor, and leaves the stack before it returns. Such
+a patch therefore strands nothing, and a `Reflect.apply` that only
+delegates leaves every method working.
+
+Each call hands the constructor the shared executor bound to that
+call's number, through the `bind` captured at load. A bound function
+registers no callback. A script that keeps one call's executor and
+calls it later runs nothing: not after the call returned, and not
+during another call, nested or not. Only that call's own constructor,
+while it builds that call's `Promise`, can run it. A `Reflect.apply`
+patched after load still sees the unbound executor and every number,
+as it sees every session id. Each number is AES of a counter under the
+key session ids use, so a script that saw the unbound executor and
+some numbers cannot step from them to a later call's number.
+
+If that `bind` throws, as it does when its capture failed at load, the
+call hands the constructor the unbound executor instead, so its
+`Promise` still settles. A script that keeps the unbound executor can
+then run any later call whose `bind` failed too.
+
+A `Reflect.get` or `Reflect.set` that throws while Go reads a
+callback's arguments or writes back its result still stops the Go
+runtime, as a throwing getter does: `wasm_exec.js` does not catch it.
+TinyGo has no `recover()` on WebAssembly, so there the exception still
+ends the program.
+
+A synchronous method whose JS call throws returns `undefined`, not
+its disposed value. A failed `capabilities()` on a live session is
+therefore distinct from the `[]` it returns after `dispose()`.
+`dispose()` frees the session even when its own JS call throws.
+
+`createSession` rejects when `opts` is not a plain object. It also
+rejects when `opts.workspace` is present but is not a plain object of
+path-to-source strings: `null`, a string, an array, and a boxed
+`String` all reject. An array-like is rejected because its indices
+would otherwise become file paths `"0"`, `"1"`, and so on. An absent
+`workspace` means an empty workspace, and a non-string entry value is
+skipped. A present `configYAML` that is not a string, such as `null` or
+a `Buffer`, rejects too; an absent one means the default config.
 
 ## WASM limits and size budgets
 
@@ -263,9 +483,11 @@ result matches the native engine on the same in-memory fixture.
 
 Both target budgets are met and CI-verified:
 
-- The standard Go WASM artifact is about 11.2 MB uncompressed (2.8 MB
-  gzipped, the figure that crosses the wire), measured by
-  `cmd/mdsmith-wasm/size_test.go`. It was about 40 MB before
+- The standard Go WASM artifact is about 13.3 MiB uncompressed (about
+  3.3 MiB gzipped at standard compression, the figure that crosses the
+  wire; `cmd/mdsmith-wasm/size_test.go` measures about 4.1 MiB at the
+  pessimistic BestSpeed level and fails above 4.25 MiB). It was about
+  40 MB before
   `cuelang.org/go` was removed: CUE (95 packages) plus `cockroachdb/apd`
   and protobuf were the dominant cost, pulled in by `internal/schema`
   (MDS020 file-schema validation), `internal/fieldinterp` (catalog and

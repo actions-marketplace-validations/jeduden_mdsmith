@@ -15,11 +15,14 @@
 package index
 
 import (
+	"cmp"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
+
+	"github.com/jeduden/mdsmith/internal/linkgraph"
 )
 
 // SymbolKind enumerates the four symbol shapes the index recognizes.
@@ -96,6 +99,23 @@ const (
 	// literal entry is a resolved edge to the input file; a glob entry
 	// is emitted Unresolved, like a catalog edge.
 	EdgeBuild
+	// EdgeWikilink is an Obsidian-style `[[stem]]` link. Its TargetLabel
+	// holds the lowercased basename stem it resolves by; TargetFile is
+	// empty and Unresolved is set, because a stem match needs the whole
+	// workspace and cannot be resolved during the per-file build. The
+	// move planner keys these by stem via IncomingWikilinkEdges. They
+	// are kept in FileEntry.Wikilinks, not Outgoing, so no path-based
+	// query or OutgoingEdges view ever sees one.
+	EdgeWikilink
+	// EdgeWikilinkName is a typed Obsidian-style `[[name.ext]]` link (or
+	// `![[name.ext]]` embed), which resolves by exact file name rather
+	// than by stem. Its TargetLabel holds the lowercased base name
+	// (linkgraph.WikilinkKey); like EdgeWikilink it is Unresolved with
+	// an empty TargetFile. It is a kind of its own because a name key
+	// can equal a stem key (`[[img.png]]` names img.png, while
+	// `[[img.png.md]]` names img.png.md by the stem `img.png`). The move
+	// planner keys these via IncomingWikilinkNameEdges.
+	EdgeWikilinkName
 )
 
 // Edge records one reference from a source position to a target.
@@ -134,8 +154,14 @@ type FileEntry struct {
 	Path string
 	// Symbols are this file's symbols, in document order.
 	Symbols []Symbol
-	// Outgoing are the references this file emits.
+	// Outgoing are the references this file emits, except wikilinks.
 	Outgoing []Edge
+	// Wikilinks are this file's EdgeWikilink and EdgeWikilinkName
+	// edges, in document order. They are kept out of Outgoing because
+	// a wikilink names its file by key, not by path, so it has no
+	// TargetFile for a view over OutgoingEdges to show; only the move
+	// planner reads them, through the IncomingWikilink*Edges lookups.
+	Wikilinks []Edge
 	// Title is the front-matter `title:` value if set, "" otherwise.
 	Title string
 	// Kinds are the front-matter `kinds:` values if set.
@@ -460,15 +486,7 @@ func (i *Index) BacklinksFor(file string) []Edge {
 		return nil
 	}
 	edges := i.IncomingEdges(file, "")
-	sort.Slice(edges, func(a, b int) bool {
-		if edges[a].SourceFile != edges[b].SourceFile {
-			return edges[a].SourceFile < edges[b].SourceFile
-		}
-		if edges[a].SourceLine != edges[b].SourceLine {
-			return edges[a].SourceLine < edges[b].SourceLine
-		}
-		return edges[a].SourceCol < edges[b].SourceCol
-	})
+	sortEdgesBySource(edges)
 	return edges
 }
 
@@ -484,6 +502,134 @@ func (i *Index) OutgoingEdges(file string) []Edge {
 	out := make([]Edge, len(fe.Outgoing))
 	copy(out, fe.Outgoing)
 	return out
+}
+
+// IncomingPathEdges returns every workspace edge that addresses file by
+// a rewritable path — a file link (with or without an anchor
+// fragment), an `<?include?>` path, or a resolved `<?build?>` input —
+// regardless of the anchor. It is the exact set a file move rewrites.
+//
+// Same-file anchor links (`[x](#sec)`) and label-based reference links
+// (`[x][label]`) carry no path token and are excluded (their
+// TargetFile is empty). Unresolved edges — catalog globs and glob
+// build inputs — are skipped too: their target is not yet a concrete
+// file. Wikilinks are never seen: they sit in FileEntry.Wikilinks.
+// The result is freshly allocated and sorted by (SourceFile,
+// SourceLine, SourceCol) for deterministic edits.
+func (i *Index) IncomingPathEdges(file string) []Edge {
+	if i == nil {
+		return nil
+	}
+	file = NormalizePath(file)
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	var out []Edge
+	for _, fe := range i.files {
+		for _, e := range fe.Outgoing {
+			if e.Unresolved || e.TargetFile == "" {
+				continue
+			}
+			if NormalizePath(e.TargetFile) != file {
+				continue
+			}
+			out = append(out, e)
+		}
+	}
+	sortEdgesBySource(out)
+	return out
+}
+
+// IncomingWikilinkEdges returns every `[[stem]]` edge whose target
+// basename stem matches stem, compared case-insensitively (the same
+// key the wikilink resolver files stems under, linkgraph.FileNameKey).
+// A file move keys these by the moved file's basename stem, since a
+// wikilink names a file by stem rather than by path. The result is
+// freshly allocated and sorted by (SourceFile, SourceLine, SourceCol).
+func (i *Index) IncomingWikilinkEdges(stem string) []Edge {
+	return i.wikilinkEdges(EdgeWikilink, linkgraph.FileNameKey(stem))
+}
+
+// IncomingWikilinkNameEdges returns every typed `[[name.ext]]` edge
+// whose target base name matches name, compared case-insensitively (the
+// key the wikilink resolver files exact names under,
+// linkgraph.FileNameKey). A move of a non-Markdown file keys these by
+// its base name. The result is freshly allocated and sorted by
+// (SourceFile, SourceLine, SourceCol).
+func (i *Index) IncomingWikilinkNameEdges(name string) []Edge {
+	return i.wikilinkEdges(EdgeWikilinkName, linkgraph.FileNameKey(name))
+}
+
+// wikilinkEdges returns every edge of kind whose TargetLabel is key,
+// sorted by source. A nil index has none.
+func (i *Index) wikilinkEdges(kind EdgeKind, key string) []Edge {
+	if i == nil {
+		return nil
+	}
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	var out []Edge
+	for _, fe := range i.files {
+		for _, e := range fe.Wikilinks {
+			if e.Kind == kind && e.TargetLabel == key {
+				out = append(out, e)
+			}
+		}
+	}
+	sortEdgesBySource(out)
+	return out
+}
+
+// sortEdgesBySource orders edges by (SourceFile, SourceLine, SourceCol)
+// so move and backlink queries return a stable, reviewable order. Its
+// callers collect edges by ranging over the index's file map, so the
+// input order varies between calls; compareEdgesBySource breaks every
+// remaining tie on the other Edge fields, so the output is the same
+// whatever order the edges arrive in, even though slices.SortFunc is
+// not a stable sort. slices.SortFunc compares the concrete Edge values
+// directly, unlike sort.Slice, which drives reflect.Swapper internally
+// (see docs/development/high-performance-go.md, "reflect in hot
+// paths"), and pdqsort moves the 96-byte Edge values less than a
+// stable sort's merge rotations would.
+func sortEdgesBySource(edges []Edge) {
+	slices.SortFunc(edges, compareEdgesBySource)
+}
+
+// compareEdgesBySource is sortEdgesBySource's total order: SourceFile,
+// SourceLine, SourceCol first, then Kind, TargetFile, TargetAnchor,
+// TargetLabel, and Unresolved (false first) as tie-breaks. Two edges
+// compare equal only when every field is equal, so an unstable sort
+// cannot reorder distinguishable edges. Each key returns as soon as it
+// differs, so the common case compares one string.
+func compareEdgesBySource(a, b Edge) int {
+	if c := strings.Compare(a.SourceFile, b.SourceFile); c != 0 {
+		return c
+	}
+	if a.SourceLine != b.SourceLine {
+		return cmp.Compare(a.SourceLine, b.SourceLine)
+	}
+	if a.SourceCol != b.SourceCol {
+		return cmp.Compare(a.SourceCol, b.SourceCol)
+	}
+	if a.Kind != b.Kind {
+		return cmp.Compare(a.Kind, b.Kind)
+	}
+	if c := strings.Compare(a.TargetFile, b.TargetFile); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.TargetAnchor, b.TargetAnchor); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.TargetLabel, b.TargetLabel); c != 0 {
+		return c
+	}
+	switch {
+	case a.Unresolved == b.Unresolved:
+		return 0
+	case a.Unresolved:
+		return 1
+	default:
+		return -1
+	}
 }
 
 // DependencyOrder returns paths reordered so that a file's
@@ -737,7 +883,45 @@ func nameMatches(name, q string) bool {
 	if q == "" {
 		return true
 	}
-	return strings.Contains(strings.ToLower(name), q)
+	return containsFold(name, q)
+}
+
+// containsFold reports whether q, already lower-cased, is a substring of
+// name under case folding. An ASCII name is folded in place with no
+// allocation; a non-ASCII name takes the strings.ToLower path, because
+// lower-casing can change byte length for non-ASCII runes. A non-ASCII q
+// never matches an ASCII name: the byte compare below fails on its first
+// non-ASCII byte.
+func containsFold(name, q string) bool {
+	if !isASCII(name) {
+		return strings.Contains(strings.ToLower(name), q)
+	}
+	for i := 0; i+len(q) <= len(name); i++ {
+		j := 0
+		for j < len(q) {
+			c := name[i+j]
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != q[j] {
+				break
+			}
+			j++
+		}
+		if j == len(q) {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 // SymbolMatch pairs a Symbol with the file that contains it. Returned

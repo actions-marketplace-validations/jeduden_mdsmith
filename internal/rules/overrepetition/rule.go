@@ -4,6 +4,7 @@ package overrepetition
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -21,10 +22,13 @@ func init() {
 // Rule implements MDS075. It counts every content word per scope unit
 // (file, section, or paragraph) and emits a diagnostic when any word's
 // count exceeds Max. Words in Stopwords are subtracted before checking.
-// The rule is off by default and requires Max > 0 to fire.
+// The rule is off by default (max: -1) and fires only when Max >= 1.
 type Rule struct {
-	Scope          string
-	Max            int // 0 = unconfigured (skip); -1 = unlimited (skip)
+	Scope string
+	// Max is the per-word limit: >= 1 to fire, or -1 (the default) for
+	// no limit. Settings reject 0 and values below -1, so 0 only appears
+	// as the zero value of an unconfigured Rule, which Check skips.
+	Max            int
 	MinLength      int
 	Stopwords      []string
 	lowerStopwords map[string]struct{}
@@ -75,14 +79,12 @@ func (r *Rule) checkFile(f *lint.File) []lint.Diagnostic {
 }
 
 // checkSections checks word frequency per heading-bounded section.
-// Prose before the first heading is treated as an implicit preamble section
-// anchored at line 1. A single freq map is reused across sections (cleared
-// between them) to keep the active-path alloc count within the ≤10 budget.
+// Prose before the first heading, and a headingless file as a whole, are
+// treated as an implicit preamble section anchored at line 1. A single
+// freq map is reused across sections (cleared between them) to keep the
+// active-path alloc count within the ≤10 budget.
 func (r *Rule) checkSections(f *lint.File) []lint.Diagnostic {
 	headings := astutil.CollectSectionHeadings(f)
-	if len(headings) == 0 {
-		return nil
-	}
 	paragraphs := astutil.CollectSectionParagraphsWithText(f)
 	totalLines := len(f.Lines)
 	if totalLines > 0 && len(f.Lines[totalLines-1]) == 0 {
@@ -91,13 +93,39 @@ func (r *Rule) checkSections(f *lint.File) []lint.Diagnostic {
 
 	freq := make(map[string]int, 32) // 32 covers typical prose vocabulary per section
 
+	// lo is a skip-ahead-only cursor into paragraphs, shared by the
+	// preamble scan below and the per-heading loop that follows. It
+	// only ever advances past a paragraph once that paragraph's line
+	// is known to be before every remaining heading's start (headings
+	// are ascending, so a paragraph before headings[i].Line is also
+	// before headings[i+1].Line, headings[i+2].Line, ...) — matching
+	// astutil.SectionBodies's lo cursor. Crucially, lo is NOT advanced
+	// past the paragraphs a heading's own window collects: unlike
+	// maxsectionlength's flat, non-overlapping partition,
+	// astutil.SectionEnd's window for a shallow heading extends past
+	// its nested subsections, so a subsection's own iteration must
+	// still be able to collect paragraphs an ancestor heading's wider
+	// window already walked. This still turns the "skip the already-
+	// passed prefix" work into O(paragraphs) total instead of
+	// O(headings) rescans of it; the "collect this heading's window"
+	// work stays proportional to that section's own size, which is
+	// unavoidable for a hierarchical section model. See
+	// docs/development/high-performance-go.md's "Skip work you don't
+	// need".
+	lo := 0
+
 	// Check preamble paragraphs (before the first heading) as one implicit section.
 	// Skip the allocation when no preamble paragraphs exist (the common case).
-	firstHeadingLine := headings[0].Line
-	for j := range paragraphs {
-		if paragraphs[j].Line < firstHeadingLine {
-			r.accum(freq, paragraphs[j].ExtractText(f.Source))
-		}
+	// Preamble paragraphs precede every heading, so unlike the per-heading
+	// window below, lo can safely advance past them for good. With no
+	// headings every paragraph is preamble: the whole file is one section.
+	firstHeadingLine := math.MaxInt
+	if len(headings) > 0 {
+		firstHeadingLine = headings[0].Line
+	}
+	for lo < len(paragraphs) && paragraphs[lo].Line < firstHeadingLine {
+		r.accum(freq, paragraphs[lo].ExtractText(f.Source))
+		lo++
 	}
 	var diags []lint.Diagnostic
 	if len(freq) > 0 {
@@ -108,10 +136,8 @@ func (r *Rule) checkSections(f *lint.File) []lint.Diagnostic {
 	for i, h := range headings {
 		end := astutil.SectionEnd(headings, i, totalLines)
 		clear(freq)
-		for j := range paragraphs {
-			if paragraphs[j].Line < h.Line || paragraphs[j].Line >= end {
-				continue
-			}
+		lo = astutil.AdvancePastLine(paragraphs, lo, h.Line)
+		for j := lo; j < len(paragraphs) && paragraphs[j].Line < end; j++ {
 			r.accum(freq, paragraphs[j].ExtractText(f.Source))
 		}
 		r.removeStopwords(freq)
@@ -220,6 +246,9 @@ func (r *Rule) applyMax(v any) error {
 	n, ok := settings.ToInt(v)
 	if !ok {
 		return fmt.Errorf("over-repetition: max must be an integer, got %T", v)
+	}
+	if n == 0 || n < -1 {
+		return fmt.Errorf("over-repetition: max must be a positive integer (≥1) or -1 to disable; got %d", n)
 	}
 	r.Max = n
 	return nil

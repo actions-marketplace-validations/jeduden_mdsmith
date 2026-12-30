@@ -29,7 +29,11 @@ package listscan
 
 import (
 	"bytes"
+	"cmp"
+	"slices"
 
+	"github.com/jeduden/mdsmith/internal/lint"
+	"github.com/jeduden/mdsmith/internal/mdfence"
 	"github.com/jeduden/mdsmith/internal/rules/astutil"
 )
 
@@ -77,6 +81,15 @@ type List struct {
 	TopLevel bool
 }
 
+// ParseLists scans lines and returns every list in document order. It
+// skips the flat item slice that Parse builds, for callers that walk
+// List.Items themselves.
+func ParseLists(lines [][]byte) []List {
+	p := &parser{lines: lines}
+	p.run()
+	return p.lists
+}
+
 // Parse scans lines and returns every list in document order plus a flat
 // slice of every item in document order. The flat item slice is built
 // from the lists' final Items, so the MultiBlock and Number values it
@@ -96,11 +109,7 @@ func Parse(lines [][]byte) (lists []List, items []Item) {
 // list closes, which can place them after a later sibling's items; a
 // stable sort by line restores document order for the flat slice.
 func sortByLine(items []Item) []Item {
-	for i := 1; i < len(items); i++ {
-		for j := i; j > 0 && items[j-1].Line > items[j].Line; j-- {
-			items[j-1], items[j] = items[j], items[j-1]
-		}
-	}
+	slices.SortStableFunc(items, func(a, b Item) int { return cmp.Compare(a.Line, b.Line) })
 	return items
 }
 
@@ -186,7 +195,8 @@ func (p *parser) scanLine(i int, line []byte) int {
 	lineNo := i + 1
 	indent := astutil.CountLeadingSpaces(line)
 	markerToken := hasMarkerToken(line, indent)
-	interrupts := interruptsParagraph(line, indent)
+	interrupts := lint.StartsInterruptingBlock(line)
+	setext := p.isSetextUnderline(line, indent)
 
 	// Close any open item whose content column the line's indent does not
 	// reach, so the surviving stack top is the item this line belongs to.
@@ -210,12 +220,12 @@ func (p *parser) scanLine(i int, line []byte) int {
 	// columns past the parent content column (same indent budget a marker
 	// gets). Detect it relative to baseCol so a fence nested inside a list
 	// item — whose absolute indent is the item's content column — is still
-	// recognized.
-	if fence, ok := openingFenceRel(line, indent, baseCol); ok {
+	// recognized; mdfence expands tabs at their true columns.
+	if fence, ok := mdfence.OpenIn(line, 0, baseCol); ok {
 		// A fenced code block is not a paragraph, so a marker after it (once
 		// the block closes) interrupts nothing.
 		p.topInParagraph = false
-		return p.consumeFence(i, fence)
+		return p.consumeFence(i, fence, baseCol)
 	}
 
 	if mi, ok := parseMarker(line, indent, baseCol); ok && !p.markerIsLazyText(indent, mi) {
@@ -226,13 +236,51 @@ func (p *parser) scanLine(i int, line []byte) int {
 		return i
 	}
 	p.handleContinuation(lineNo, indent)
-	// Track top-level paragraph state for the next line's interruption test:
-	// when this line lands at the document root, a plain-text line opens or
-	// continues a paragraph while a heading or thematic break does not.
-	if len(p.stack) == 0 {
+	switch {
+	case setext:
+		// The underline turns the open paragraph into a heading, which
+		// ends it, so a marker on the next line interrupts nothing.
+		if n := len(p.stack); n > 0 {
+			p.stack[n-1].inParagraph = false
+		} else {
+			p.topInParagraph = false
+		}
+	case len(p.stack) == 0:
+		// Track top-level paragraph state for the next line's interruption
+		// test: when this line lands at the document root, a plain-text line
+		// opens or continues a paragraph, while a line that opens another
+		// block (a heading, a thematic break, a block quote) does not.
 		p.topInParagraph = !interrupts
 	}
 	return i
+}
+
+// isSetextUnderline reports whether line, at indent, is a setext heading
+// underline: a paragraph is open in the line's own container (the
+// document root, or the innermost open item when the indent reaches its
+// content column), and the line is a run of '=' or of '-' within three
+// columns of that container, with only spaces or tabs after it. A lazy
+// line at lower indent cannot be one.
+func (p *parser) isSetextUnderline(line []byte, indent int) bool {
+	if p.blankRun > 0 {
+		return false
+	}
+	baseCol, open := 0, p.topInParagraph
+	if n := len(p.stack); n > 0 {
+		top := p.stack[n-1]
+		if indent < top.contentCol {
+			return false
+		}
+		baseCol, open = top.contentCol, top.inParagraph
+	}
+	if !open || indent-baseCol >= 4 {
+		return false
+	}
+	// scanLine sees only non-blank lines, so a non-space byte sits at
+	// indent and run is not empty.
+	run := bytes.TrimRight(line[indent:], " \t\r")
+	c := run[0]
+	return (c == '=' || c == '-') && len(bytes.Trim(run, string(c))) == 0
 }
 
 // consumeFence handles a fenced code block opening at 0-based index open.
@@ -241,9 +289,11 @@ func (p *parser) scanLine(i int, line []byte) int {
 // closing fence are skipped so their bytes are never read as list
 // markers, while the containing list's LastLine extends to the last
 // content line (never the closing fence, matching goldmark's
-// FencedCodeBlock.Lines). It returns the 0-based index of the block's
-// last line.
-func (p *parser) consumeFence(open int, fence fenceInfo) int {
+// FencedCodeBlock.Lines). baseCol is the content column of the item the
+// fence opened inside (0 at the top level); the closing fence is
+// recognized relative to it, mirroring goldmark's container-relative
+// fence parsing. It returns the 0-based index of the block's last line.
+func (p *parser) consumeFence(open int, fence mdfence.Fence, baseCol int) int {
 	openLine := open + 1
 	if len(p.stack) > 0 {
 		top := &p.stack[len(p.stack)-1]
@@ -263,7 +313,8 @@ func (p *parser) consumeFence(open int, fence fenceInfo) int {
 		if i == len(p.lines)-1 && len(p.lines[i]) == 0 {
 			break
 		}
-		if closingFence(p.lines[i], fence) {
+		line := p.lines[i]
+		if mdfence.CloseIn(line, fence, 0, baseCol) {
 			return i
 		}
 		if len(p.stack) > 0 {
@@ -275,14 +326,15 @@ func (p *parser) consumeFence(open int, fence fenceInfo) int {
 }
 
 // markerIsLazyText reports whether a recognized marker must be absorbed
-// as paragraph text rather than open a list item. Per CommonMark an
-// ordered list whose first number is not 1 cannot interrupt a paragraph:
-// when the marker would nest inside (or continue) an item whose current
-// block is an open paragraph with no intervening blank line, an ordered
-// marker numbered other than 1 is lazy text, not a new sublist. Bullets
-// and ordered markers numbered 1 always interrupt.
+// as paragraph text rather than open a list item. Per CommonMark a list
+// item interrupts a paragraph only when it has content and, if ordered,
+// its number is 1: when the marker would nest inside (or continue) an
+// item whose current block is an open paragraph with no intervening
+// blank line, an empty item or an ordered marker numbered other than 1
+// is lazy text, not a new sublist. (A lone "-" there is a setext
+// underline, which is not a list either.) Other markers interrupt.
 func (p *parser) markerIsLazyText(indent int, mi markerInfo) bool {
-	if !mi.ordered || mi.number == 1 {
+	if !mi.empty && (!mi.ordered || mi.number == 1) {
 		return false
 	}
 	if p.blankRun > 0 {
@@ -302,42 +354,6 @@ func (p *parser) markerIsLazyText(indent int, mi markerInfo) bool {
 	// reaches the item's content column; a shallower marker is a sibling
 	// or closes the item and does interrupt.
 	return indent >= top.contentCol
-}
-
-// interruptsParagraph reports whether line begins a block that interrupts
-// an open paragraph, so it cannot be a lazy continuation. It covers the
-// constructs CommonMark lets interrupt a paragraph and that the list
-// rules' corpus exercises: ATX headings, fenced-code openers, and
-// thematic breaks. (Blank lines are handled by the caller; HTML blocks
-// and block quotes are out of scope for the list corpus.)
-func interruptsParagraph(line []byte, indent int) bool {
-	if indent >= 4 || indent >= len(line) {
-		return false
-	}
-	if isThematicBreak(line) {
-		return true
-	}
-	if line[indent] == '#' {
-		j := indent
-		for j < len(line) && line[j] == '#' {
-			j++
-		}
-		level := j - indent
-		if level >= 1 && level <= 6 &&
-			(j >= len(line) || line[j] == ' ' || line[j] == '\t' || line[j] == '\r') {
-			return true
-		}
-	}
-	if c := line[indent]; c == '`' || c == '~' {
-		j := indent
-		for j < len(line) && line[j] == c {
-			j++
-		}
-		if j-indent >= 3 {
-			return true
-		}
-	}
-	return false
 }
 
 // hasMarkerToken reports whether the line carries a bullet or ordered
@@ -691,62 +707,6 @@ func atoiBytes(b []byte) int {
 		n = n*10 + int(c-'0')
 	}
 	return n
-}
-
-// fenceInfo describes a fenced-code opening fence.
-type fenceInfo struct {
-	char   byte
-	length int
-	// baseCol is the content column of the item the fence opened inside
-	// (0 at the top level). The closing fence is recognized relative to
-	// this column, mirroring goldmark's container-relative fence parsing.
-	baseCol int
-}
-
-// openingFenceRel parses line as a fenced-code opener relative to baseCol:
-// the fence run must sit no more than 3 columns past baseCol, be a run of
-// 3 or more identical “ ` “ or `~` characters, and (for backtick
-// fences) carry no backtick in the info string. It mirrors goldmark's
-// container-relative fence parsing so a fence nested inside a list item is
-// recognized at its indented position.
-func openingFenceRel(line []byte, indent, baseCol int) (fenceInfo, bool) {
-	if indent-baseCol >= 4 || indent >= len(line) {
-		return fenceInfo{}, false
-	}
-	ch := line[indent]
-	if ch != '`' && ch != '~' {
-		return fenceInfo{}, false
-	}
-	j := indent
-	for j < len(line) && line[j] == ch {
-		j++
-	}
-	length := j - indent
-	if length < 3 {
-		return fenceInfo{}, false
-	}
-	if ch == '`' && bytes.IndexByte(line[j:], '`') >= 0 {
-		return fenceInfo{}, false
-	}
-	return fenceInfo{char: ch, length: length, baseCol: baseCol}, true
-}
-
-// closingFence reports whether line closes a fence opened with fi: its
-// fence run sits no more than 3 columns past fi.baseCol, runs >= fi.length
-// identical fence characters, and is followed only by whitespace.
-func closingFence(line []byte, fi fenceInfo) bool {
-	indent := astutil.CountLeadingSpaces(line)
-	if indent-fi.baseCol >= 4 {
-		return false
-	}
-	j := indent
-	for j < len(line) && line[j] == fi.char {
-		j++
-	}
-	if j-indent < fi.length {
-		return false
-	}
-	return isBlankLine(line[j:])
 }
 
 // isThematicBreak reports whether line is a thematic break (3+ of a

@@ -7,7 +7,7 @@ summary: >-
   With every surface flipped, delete cue/cuelite's CUE
   delegation and remove cuelang.org/go from go.mod; replace the
   tinygo-incompatible sync.Map.CompareAndDelete in
-  internal/lint/runcache.go; get the standard-Go WASM build
+  internal/runcache/runcache.go; get the standard-Go WASM build
   under the plan-215 budget (the tinygo build still fails on
   unimplemented os.* calls — criterion unmet); update the
   engine-api page and the layering map.
@@ -82,7 +82,7 @@ above the `sonnet` band.
    or the new parser's tree before the module leaves. Re-run
    `grep -rl cuelang.org/ --include=*_test.go` until it is empty.
 5. Replace `sync.Map.CompareAndDelete` in
-   [runcache.go](../internal/lint/runcache.go) with a
+   [runcache.go](../internal/runcache/runcache.go) with a
    mutex-guarded map, red/green.
 6. Get the standard-Go and `tinygo build -target wasm
    ./cmd/mdsmith-wasm` builds passing; tighten
@@ -109,8 +109,10 @@ above the `sonnet` band.
       allocs/op guard (`bench_test.go`). No package imports
       `cuelang.org/...` from a non-test file.
 - [x] Standard-Go WASM artifact ≤ 18 MB — measured ~11.2 MB raw /
-      ~2.8 MB gzipped; `cmd/mdsmith-wasm/size_test.go` asserts the
-      tightened ceilings (14 MiB raw / 4 MiB gzip).
+      ~2.8 MB gzipped at the time; `cmd/mdsmith-wasm/size_test.go`
+      asserted the tightened ceilings then (14 MiB raw / 4 MiB gzip).
+      The gzip ceiling was later bumped to 4.25 MiB as cumulative
+      rule-engine growth wore the original margin down to near zero.
 - [x] `tinygo build -target wasm ./cmd/mdsmith-wasm` succeeds and is
       ≤ 8 MB. The `os.Chmod`, `os.SameFile`, and
       `os.Symlink`/`filepath.EvalSymlinks` calls are now behind

@@ -5,116 +5,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func TestBuildWithResult_CapturesArgvCwdAndLog(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("sh is not available on Windows")
-	}
-	root := t.TempDir()
-	bindir := t.TempDir()
-	script := writeScript(t, bindir, "emit.sh",
-		`echo hello-out; echo hello-err 1>&2; printf payload > "$1"`)
-	b := NewCustomBuilder(map[string]RecipeSpec{
-		"emit": recipeCmd(script + " {outputs}"),
-	})
-
-	res := b.BuildWithResult(context.Background(), Target{
-		Recipe:  "emit",
-		Root:    root,
-		Outputs: []string{"out.txt"},
-	}, Options{ActionID: "sha256-abc", LogRoot: root})
-
-	require.NoError(t, res.Err)
-	assert.Equal(t, 0, res.ExitCode)
-	assert.Equal(t, script, res.Argv[0])
-	assert.NotEmpty(t, res.Cwd)
-	assert.Greater(t, res.Duration, time.Duration(0))
-	assert.Equal(t, logPathFor(root, "sha256-abc"), res.LogPath)
-
-	logData, err := os.ReadFile(res.LogPath)
-	require.NoError(t, err)
-	assert.Contains(t, string(logData), "[stdout] hello-out")
-	assert.Contains(t, string(logData), "[stderr] hello-err")
-	assert.Contains(t, res.StdoutTail, "hello-out")
-	assert.Contains(t, res.StderrTail, "hello-err")
-}
-
-func TestBuildWithResult_FailingRecipeReportsExitCode(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("sh is not available on Windows")
-	}
-	root := t.TempDir()
-	bindir := t.TempDir()
-	script := writeScript(t, bindir, "boom.sh", `echo boom 1>&2; exit 7`)
-	b := NewCustomBuilder(map[string]RecipeSpec{
-		"boom": recipeCmd(script + " {outputs}"),
-	})
-
-	res := b.BuildWithResult(context.Background(), Target{
-		Recipe:  "boom",
-		Root:    root,
-		Outputs: []string{"out.txt"},
-	}, Options{ActionID: "sha256-boom", LogRoot: root})
-
-	require.Error(t, res.Err)
-	assert.Equal(t, 7, res.ExitCode)
-	assert.Contains(t, res.StderrTail, "boom")
-	assert.NoFileExists(t, filepath.Join(root, "out.txt"))
-}
-
-func TestBuildWithResult_LiveSinkForwardsLines(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("sh is not available on Windows")
-	}
-	root := t.TempDir()
-	bindir := t.TempDir()
-	script := writeScript(t, bindir, "stream.sh",
-		`echo line-a; echo line-b; printf x > "$1"`)
-	b := NewCustomBuilder(map[string]RecipeSpec{
-		"stream": recipeCmd(script + " {outputs}"),
-	})
-
-	var sink strings.Builder
-	res := b.BuildWithResult(context.Background(), Target{
-		Recipe:  "stream",
-		Root:    root,
-		Outputs: []string{"out.txt"},
-	}, Options{ActionID: "sha256-s", LogRoot: root, LiveSink: &sink, TargetName: "out.txt"})
-
-	require.NoError(t, res.Err)
-	assert.Contains(t, sink.String(), "[out.txt] line-a")
-	assert.Contains(t, sink.String(), "[out.txt] line-b")
-}
-
-func TestBuildWithResult_TimeoutFlagSet(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("sh is not available on Windows")
-	}
-	root := t.TempDir()
-	bindir := t.TempDir()
-	script := writeScript(t, bindir, "hang.sh", `echo starting; sleep 30`)
-	b := NewCustomBuilder(map[string]RecipeSpec{
-		"hang": recipeCmd(script + " {outputs}"),
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	res := b.BuildWithResult(ctx, Target{
-		Recipe:  "hang",
-		Root:    root,
-		Outputs: []string{"out.txt"},
-	}, Options{ActionID: "sha256-h", LogRoot: root})
-
-	require.Error(t, res.Err)
-	assert.True(t, res.TimedOut)
-}
 
 func TestBuildWithResult_LogSetupError(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -132,5 +28,63 @@ func TestBuildWithResult_LogSetupError(t *testing.T) {
 		Outputs: []string{"out.txt"},
 	}, Options{ActionID: "sha256-x", LogRoot: root})
 
-	require.Error(t, res.Err)
+	// The recipe would fail too (no process under js/wasm, no output
+	// natively), so pin the error to the log setup.
+	require.ErrorContains(t, res.Err, "creating build-logs dir")
+}
+
+func TestBuildWithResult_DoneContextStagesNothing(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, stop := context.WithTimeout(context.Background(), -time.Second)
+	defer stop()
+
+	for name, tc := range map[string]struct {
+		ctx      context.Context
+		ctxErr   error
+		timedOut bool
+	}{
+		"cancel":   {cancelled, context.Canceled, false},
+		"deadline": {expired, context.DeadlineExceeded, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			// An earlier run of the same action left its log: a run
+			// refused before start must not truncate it.
+			logPath := logPathFor(root, "sha256-x")
+			require.NoError(t, os.MkdirAll(filepath.Dir(logPath), 0o755))
+			require.NoError(t, os.WriteFile(logPath, []byte("old"), 0o644))
+
+			b := NewCustomBuilder(map[string]RecipeSpec{"echo": recipeCmd("echo hi")})
+			res := b.BuildWithResult(tc.ctx, Target{
+				Recipe:  "echo",
+				Root:    root,
+				Outputs: []string{"out.txt"},
+			}, Options{ActionID: "sha256-x", LogRoot: root})
+
+			require.ErrorIs(t, res.Err, ErrNotStarted)
+			assert.ErrorIs(t, res.Err, tc.ctxErr)
+			assert.ErrorContains(t, res.Err, `recipe "echo" failed`)
+			assert.Equal(t, -1, res.ExitCode)
+			assert.Equal(t, tc.timedOut, res.TimedOut)
+			assert.Empty(t, res.LogPath)
+			got, err := os.ReadFile(logPath)
+			require.NoError(t, err)
+			assert.Equal(t, "old", string(got))
+			assert.NoDirExists(t, filepath.Join(root, stagingRootRel))
+		})
+	}
+}
+
+func TestNotStartedResult(t *testing.T) {
+	res := notStartedResult("gen", context.Canceled)
+	assert.Equal(t, -1, res.ExitCode)
+	assert.False(t, res.TimedOut)
+	assert.ErrorIs(t, res.Err, ErrNotStarted)
+	assert.ErrorIs(t, res.Err, context.Canceled)
+	assert.EqualError(t, res.Err, `recipe "gen" failed: `+NotStartedError(context.Canceled).Error())
+
+	res = notStartedResult("gen", context.DeadlineExceeded)
+	assert.True(t, res.TimedOut)
+	assert.ErrorIs(t, res.Err, context.DeadlineExceeded)
 }

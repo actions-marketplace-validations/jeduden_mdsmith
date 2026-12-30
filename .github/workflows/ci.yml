@@ -63,7 +63,25 @@ jobs:
           cache-dependency-path: |
             go.sum
             tools/go.sum
-      - run: go tool -modfile=tools/go.mod golangci-lint run
+      # `go tool` would compile the linter for the target GOOS, so
+      # build it once for the host and run that one binary for every
+      # view of the module: native (linux), js/wasm (which also covers
+      # the shared !unix && !windows && !plan9 fallback files), windows,
+      # and plan9 (internal/build/exec_plan9.go). The linter's own deps
+      # (afero, charmbracelet/x/term) do not build for plan9, which is
+      # one more reason not to compile it per target; the module itself
+      # does. Files tagged wasip1 alone, such as the wasip1 spike guest,
+      # get only the go vet runs in the wasm job.
+      - name: Build golangci-lint for the host
+        run: go build -modfile=tools/go.mod -o "$RUNNER_TEMP/golangci-lint" github.com/golangci/golangci-lint/v2/cmd/golangci-lint
+      - name: Lint the native build
+        run: '"$RUNNER_TEMP/golangci-lint" run'
+      - name: Lint the js/wasm build
+        run: GOOS=js GOARCH=wasm "$RUNNER_TEMP/golangci-lint" run
+      - name: Lint the windows build
+        run: GOOS=windows GOARCH=amd64 "$RUNNER_TEMP/golangci-lint" run
+      - name: Lint the plan9 build
+        run: GOOS=plan9 GOARCH=amd64 "$RUNNER_TEMP/golangci-lint" run
 
   # Tracked manifests must stay pinned at 0.0.0-dev between releases;
   # the release workflow rewrites them with `mdsmith-release stamp`
@@ -517,9 +535,16 @@ jobs:
   # native engine on an in-memory fixture. It SKIPS when node is absent,
   # so it must run in a job that installs node or it never gates. The
   # same `go test` run also enforces the artifact size budget
-  # (size_test.go, a regression guard now at ~11.2 MB raw / ~2.8 MB
-  # gzipped after cuelang.org/go left the graph) and the Go↔JS method-set
-  # parity (methods_test.go). tinygo is built in the separate tinygo-wasm
+  # (size_test.go: ceilings of 14 MiB raw / 4.25 MiB gzipped at
+  # BestSpeed, against an artifact of ~13.1 MiB / ~4.0 MiB) and the
+  # Go↔JS method-set
+  # parity (methods_test.go). Earlier steps build the whole module for
+  # js/wasm, vet it (tests included) for js/wasm, wasip1, and plan9,
+  # and run the js/wasm-only unit tests (bridge_test.go and the
+  # cmd/mdsmith stubs) under Node, then the whole internal/build
+  # package under Node, which also runs its exec_other.go stub tests
+  # and fails if one skips.
+  # tinygo is built in the separate tinygo-wasm
   # job below, which is now enforcing (plan 247).
   wasm:
     runs-on: ubuntu-latest
@@ -533,12 +558,51 @@ jobs:
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
           node-version: "22"
-      # golangci-lint (the lint job) runs under the native GOOS, so it
-      # skips the //go:build js && wasm bridge entirely. go vet does
-      # cross-compile, so run it here to give the bridge at least
-      # vet-level static analysis.
-      - name: Vet the WASM bridge
-        run: GOOS=js GOARCH=wasm go vet ./cmd/mdsmith-wasm/...
+      - name: Build the whole module for WASM
+        # Plan 2610020725: the bridge never imports internal/build, so
+        # vet and build of ./cmd/mdsmith-wasm alone missed a js/wasm
+        # break in its exec hooks. Building ./... gates every package.
+        run: GOOS=js GOARCH=wasm go build ./...
+      # The lint job runs golangci-lint for linux, js/wasm, windows,
+      # and plan9, so wasip1-only files get no linting. go vet
+      # cross-compiles, so run it here for all three wasm-adjacent
+      # targets. Unlike go build, go vet also
+      # type-checks _test.go files, so ./... catches a test helper
+      # defined only under `unix` or `windows` (neither tag covers js,
+      # wasip1, or plan9).
+      - name: Vet the whole module, tests included, for WASM
+        run: GOOS=js GOARCH=wasm go vet ./...
+      - name: Vet the whole module, tests included, for wasip1
+        run: GOOS=wasip1 GOARCH=wasm go vet ./...
+      - name: Vet the whole module, tests included, for plan9
+        run: GOOS=plan9 GOARCH=amd64 go vet ./...
+      - name: Unit-test the WASM bridge helpers under Node
+        # Runtime logic lives in mdsmith-release per
+        # docs/development/release-tooling.md. test-js-wasm runs every
+        # test that only a js/wasm build compiles under Node and fails
+        # unless each one reports a go test -json pass (a skip fails by
+        # name).
+        run: go run ./cmd/mdsmith-release test-js-wasm ./cmd/mdsmith-wasm
+      - name: Unit-test the js/wasm exec stubs under Node
+        # Plan 2610020725: fileop_exec_wasm.go (cmd/mdsmith, tagged
+        # wasm) never compiles natively, so only a js/wasm run tests it.
+        # test-js-wasm takes one package. internal/build's exec_other.go
+        # stubs run in the --all step below, which also fails their skips
+        # (plan 2610030244).
+        run: go run ./cmd/mdsmith-release test-js-wasm ./cmd/mdsmith
+      - name: Run the whole internal/build package under Node
+        # Plan 2610021028: a test that spawns a process or opens a pipe
+        # fails under GOOS=js unless its file is tagged unix || windows
+        # || plan9 (the || plan9 keeps the plan9 vet covering it, plan
+        # 2610030243).
+        # --all runs every test in the package, so a mistagged one fails,
+        # and it fails a skip of a js/wasm-only test (exec_other.go's
+        # stub tests), so this is the package's only js/wasm run.
+        # --require-js-only keeps the default mode's guard: losing
+        # exec_other_test.go's Test functions (file deleted, retagged to
+        # build natively, or tests renamed) fails instead of passing
+        # vacuously.
+        run: go run ./cmd/mdsmith-release test-js-wasm --all --require-js-only ./internal/build
       - name: WASM smoke test, size budget, and method-set parity
         run: go test ./cmd/mdsmith-wasm/...
 

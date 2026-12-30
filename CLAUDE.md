@@ -30,6 +30,7 @@ row: "- [{summary}]({filename})"
 - [Release new directive syntax and bump the pinned CI baseline before checked-in Markdown uses it, so the `mdsmith-fixed-version` job stays green.](docs/development/adopt-new-directive-syntax.md)
 - [Overflow shard for architecture-audit-archive.md, which hit the project's file-length budget. Every finding here is resolved; the linked plans are the detailed record.](docs/development/architecture-audit-archive-2.md)
 - [Overflow shard for architecture-audit-archive-2.md, which hit the project's file-length budget. Every finding here is resolved; the linked plans are the detailed record.](docs/development/architecture-audit-archive-3.md)
+- [Second overflow shard for architecture-audit-archive-2.md (2026-09-27, holding the 2026-06-26 through 2026-07-05 entries), which hit the project's file-length budget a second time. Every finding here is resolved; the linked plans are the detailed record.](docs/development/architecture-audit-archive-4.md)
 - [Older entries moved out of architecture-audit.md to keep it under the project's file-length budget. Every finding here is resolved; the linked plans are the detailed record.](docs/development/architecture-audit-archive.md)
 - [Running log of SOLID and clean-architecture findings on origin/main. The solid-architecture skill (audit mode) appends here; blockers are also filed as plans.](docs/development/architecture-audit.md)
 - [Checklist for sweeping origin/main for SOLID and boundary violations. Records findings in the audit log; schedules blockers as new plan files.](docs/development/architecture/audit-checklist.md)
@@ -47,6 +48,7 @@ row: "- [{summary}]({filename})"
 - [Label-driven merge queue workflow using jeduden/merge-queue-action.](docs/development/merge-queue.md)
 - [Why no PGO profile is committed: a checked-in `cmd/mdsmith/default.pgo` burdens every merge with a binary artifact, and the merge tooling must stay free of repo-specific entries. How to generate a profile locally, and how the release workflow generates one inside the pipeline so published binaries are profile-guided without a tracked artifact.](docs/development/pgo-profile.md)
 - [Rebase, CI monitoring, and review comment resolution.](docs/development/pr-fixup-workflow.md)
+- [Every merge to `main` publishes a `vX.Y.Z-rc.N` GitHub pre-release — the minor after the latest stable tag, with N counting up per merge — carrying the binaries, `.vsix`, and Obsidian zip, signed and attested like a stable release. No registry, no approval, never marked latest.](docs/development/release-candidates.md)
 - [The `jeduden/asdf-mdsmith` plugin installs the checksum-verified prebuilt binary; the short form awaits the asdf-plugins registry entry.](docs/development/release-channels/asdf.md)
 - [A single-file `.flatpak` bundle built in CI from the x86_64 Linux release binary and attached to each GitHub release, installed by file with host filesystem access for the linter.](docs/development/release-channels/flatpak.md)
 - [A composite action at the repository root downloads the checksum-verified release binary for the runner's OS and architecture and puts `mdsmith` on `PATH`; published to the GitHub Marketplace and pinned by commit SHA or release tag.](docs/development/release-channels/github-actions.md)
@@ -74,7 +76,7 @@ row: "- [{summary}]({filename})"
 - [GitHub PAT for forking microsoft/winget-pkgs and opening a manifest PR via komac. Gated by the `release` environment.](docs/development/secret-rotations/winget-pr-token.md)
 - [Design rationale for `website/hugo.toml` — module mounts, Goldmark renderer flags, Chroma highlight style, and the version stamp shared with `mdsmith-release`. The TOML file itself is now machine-edited by `mdsmith-release sync-messaging`, which re-emits the file via the TOML library and drops inline comments. This page is the home for those comments.](docs/development/website-config.md)
 - [`mdsmith fix` rewrites whitespace, headings, code fences, bare URLs, list indentation, and table alignment in place, looping up to 10 passes and stopping when edits stabilize. `mdsmith check` is the read-only CI sibling.](docs/features/auto-fix.md)
-- [The `<?build?>` directive declares an artifact and a recipe. `mdsmith fix` keeps the section body in sync with the recipe output; `MDS040` shell-safety-checks the recipe without running it.](docs/features/build-artifacts.md)
+- [The `<?build?>` directive declares an artifact and a recipe. `mdsmith fix` keeps the section body in sync with the recipe output, and a lint-time check rejects any recipe command that invokes a shell or uses shell operators, without running it.](docs/features/build-artifacts.md)
 - [Config layers deep-merge rule by rule: defaults, convention, kinds, then overrides. `--explain` and `mdsmith kinds resolve` show which layer set each effective value, per leaf.](docs/features/config-transparency.md)
 - [Built-in rules flag broken links and missing anchors, enforce per-file section schemas, and keep Markdown in the right folders. Schemas can be inline on a file kind or shared via `proto.md` files.](docs/features/cross-file-integrity.md)
 - [`mdsmith deps` lists what a file pulls in — includes, catalogs, build inputs, and links — or, with `--incoming`, every file that points at it. The LSP call-hierarchy walks the same graph in your editor.](docs/features/dependency-graph.md)
@@ -85,12 +87,12 @@ row: "- [{summary}]({filename})"
 - [One version-stamped Go binary ships through go install, npm, pip, uvx, mise, asdf, and GitHub Releases — with no postinstall network call, so locked-down CI installs offline.](docs/features/install-everywhere.md)
 - [`mdsmith lsp` emits diagnostics, quick-fixes, and navigation — definition, references, symbol search, and a call-hierarchy over `<?include?>`, `<?catalog?>`, and cross-file links — consumed by any LSP-aware editor.](docs/features/live-diagnostics.md)
 - [`mdsmith extract` projects a schema-conformant Markdown file into a JSON, YAML, or msgpack data tree; `mdsmith export` writes a portable, directive-free copy that renders anywhere.](docs/features/markdown-as-data.md)
-- [Pin a Markdown convention to get a curated rule preset and a target renderer flavor in one switch. `MDS034` flags syntax the flavor will not render; a placeholder vocabulary spares template tokens.](docs/features/markdown-conventions.md)
+- [Pin a Markdown convention to get a curated rule preset and a target renderer flavor in one switch. A flavor check flags syntax the flavor will not render; a placeholder vocabulary spares template tokens.](docs/features/markdown-conventions.md)
 - [A single static Go binary, no runtime to start. The workspace walk runs in parallel, embeds are linted once, and `check` is built for the hot path — an order of magnitude faster than Node markdownlint, with a CI gate against regression.](docs/features/performance.md)
 - [A `<?catalog?>` in `CLAUDE.md` keeps one `summary` line per tracked doc, so an agent reads a few thousand tokens of metadata up front and opens only the files a task touches.](docs/features/progressive-disclosure.md)
-- [CI badge, Go Report Card grade, and Codecov coverage badge report live project health. mdsmith lints its own docs with the rules it ships, and a coverage gate blocks any merge that drops below the line.](docs/features/quality.md)
+- [CI badge and Codecov coverage badge report live project health. mdsmith lints its own docs with the rules it ships, and a coverage gate blocks any merge that drops below the line.](docs/features/quality.md)
 - [`mdsmith list query 'status: "✅"' plan/` selects files by a CUE expression on front matter; `mdsmith metrics rank` ranks files by any shared metric — both ready to pipe into a release script.](docs/features/release-gating.md)
-- [Rename a heading and every workspace anchor link that points at it is rewritten in one atomic edit. Link-reference labels rename with their uses. A colliding slug fails loudly instead of silently breaking cross-file links.](docs/features/rename.md)
+- [Rename a heading and every workspace anchor link that points at it is rewritten in one atomic edit. Link-reference labels rename with their uses. Move a whole file and every incoming link, ref-def, and outbound relative link is rewritten while `git mv` stages the rename. A colliding slug fails loudly instead of silently breaking cross-file links.](docs/features/rename.md)
 - [On `mdsmith fix`, `<?toc?>` rebuilds a heading TOC, `<?catalog?>` generates an index from front matter, and `<?include?>` splices in another file. A Git merge driver auto-resolves conflicts inside those blocks.](docs/features/self-maintaining-sections.md)
 - [Cap file, section, and token-budget size; enforce reading grade and sentence count; flag verbatim copy-paste across files.](docs/features/size-and-readability.md)
 - [Keep mdsmith and APM (Microsoft's Agent Package Manager) from stepping on each other: ignore APM-deployed files so mdsmith fix never breaks a content hash, and validate your .apm/ source tree with the APM kind pack.](docs/guides/coexist-with-apm.md)
@@ -129,14 +131,16 @@ row: "- [{summary}]({filename})"
 - [Run a Language Server Protocol server on stdio for editor integrations.](docs/reference/cli/lsp.md)
 - [Git merge driver that resolves conflicts inside generated sections.](docs/reference/cli/merge-driver.md)
 - [Get, list, and rank shared Markdown metrics (file length, token estimate, readability, …).](docs/reference/cli/metrics.md)
+- [Move a Markdown file or another workspace file such as an image and rewrite every reference to it — incoming links and ref-def destinations, a moved Markdown file's own outbound relative links, and wikilinks when the basename changes (`[[stem]]` for Markdown, typed `![[name.ext]]` for other files) — staging the rename with `git mv` when the file is tracked.](docs/reference/cli/move.md)
 - [Install / manage a pre-merge-commit hook that runs `mdsmith fix` after a merge.](docs/reference/cli/pre-merge-commit.md)
 - [Select Markdown files by a CUE expression on front matter.](docs/reference/cli/query.md)
-- [Rename a heading or link-reference label and rewrite every dependent edit.](docs/reference/cli/rename.md)
+- [Retitle a heading or rename a link-reference label and rewrite every dependent edit; the kind is auto-detected or forced with `--as`, and a path-shaped request is steered to `mdsmith move`.](docs/reference/cli/rename.md)
 - [Review the .mdsmith.yml diff since it was last trusted and update the build trust marker on this clone.](docs/reference/cli/trust.md)
 - [Print the mdsmith build version and exit.](docs/reference/cli/version.md)
 - [Each file under `.mdsmith/conventions/` declares one user convention. The basename is the convention name; the file body carries a `flavor:` plus a `rules:` map. Sits alongside inline `conventions.<name>:` in `.mdsmith.yml`.](docs/reference/convention-files.md)
 - [Built-in Markdown conventions, the rule presets each one applies, and how user config layers on top via deep-merge.](docs/reference/conventions.md)
 - [The top-level `foreign-regions:` config lists `{start, end}` marker pairs whose spanned bytes mdsmith treats as opaque — style rules skip diagnostics inside a matched pair and fixers never rewrite it, while whole-file rules still count the bytes. Glob-scopable via `overrides:`; a start with no matching end reports MDS074.](docs/reference/foreign-regions.md)
+- [Two schema keys that tie a document's front matter to the rest of its contract: `frontmatter-closed:`, which decides whether an undeclared front-matter key is an error, and `\#(fmvar(name))` interpolation inside `filename:` and `path-pattern:` globs, which makes a path agree with a front-matter value.](docs/reference/frontmatter-agreement.md)
 - [Glob pattern syntax across mdsmith config, directives, and CLI argument expansion, with the supported exclusion semantics for each surface.](docs/reference/globs.md)
 - [Look up exact CLI commands, config glob and schema syntax, the built-in conventions, and the section-schema grammar.](docs/reference/index.md)
 - [Each file under `.mdsmith/kinds/` declares one kind. The basename is the kind name; the file body carries the full `KindBody` — schema, rules, `path-pattern:`, `extends:`. Sits alongside inline `kinds.<name>:` in `.mdsmith.yml`.](docs/reference/kind-files.md)
@@ -214,6 +218,7 @@ row: "- [{title}](docs/development/{filename})"
 - [Architecture audit log archive](docs/development/architecture-audit-archive.md)
 - [Architecture audit log archive (2)](docs/development/architecture-audit-archive-2.md)
 - [Architecture audit log archive (3)](docs/development/architecture-audit-archive-3.md)
+- [Architecture audit log archive (4)](docs/development/architecture-audit-archive-4.md)
 - [Architecture principles](docs/development/architecture/index.md)
 - [Coverage Gate](docs/development/coverage.md)
 - [Design system](docs/development/design-system.md)
@@ -223,6 +228,7 @@ row: "- [{title}](docs/development/{filename})"
 - [PGO and the uncommitted profile](docs/development/pgo-profile.md)
 - [PR Fixup Workflow](docs/development/pr-fixup-workflow.md)
 - [Public Markdown Library](docs/development/markdown-library.md)
+- [Release Candidates](docs/development/release-candidates.md)
 - [Release Pipeline](docs/development/release.md)
 - [Release Tooling Architecture](docs/development/release-tooling.md)
 - [Secret Rotations](docs/development/secret-rotations.md)
@@ -317,6 +323,36 @@ When adding or changing a rule, add both:
    frontmatter specifying expected diagnostics.
    Discovered automatically by
    `internal/integration/rules_test.go`.
+
+A Go test that needs a real process or pipe cannot
+run under `GOOS=js GOARCH=wasm`. Put it in a file tagged
+`//go:build unix || windows || plan9` (for
+`internal/build`, a `*_proc_test.go` file), so
+`GOOS=plan9 GOARCH=amd64 go vet ./...` still
+type-checks it. CI runs the whole
+`internal/build` package under Node with
+`mdsmith-release test-js-wasm --all --require-js-only
+./internal/build`, so an untagged one fails the build
+when it fails there.
+CI cannot see a test that passes there only because
+its process never started, so tag that one too.
+
+Plan9 has only `rc`, not `sh`, and Windows has
+neither. In `internal/build`, a test that runs an
+`sh` script or a recipe with POSIX tools must first
+call `skipWithoutPOSIXTools`. It skips on plan9 and
+on Windows. Call `skipOnPlan9` only in a test with
+its own Windows branch.
+
+`TestProcTestFilesCoverPlan9` fails when a spawn
+test file in `internal/build`, `internal/release`, or
+`cmd/mdsmith-release` drops the `plan9` tag. It also
+fails when a test in a file that builds on plan9 but
+not on js reaches `sh` before a top-level plan9
+skip. Reaching it includes a `"sh"` or `"/bin/sh"`
+string or a helper that holds one. A skip is a skip
+helper, or an `if` or `switch` on `runtime.GOOS`
+that calls `t.Skip` for `"plan9"`.
 
 ### Config Merge Semantics
 

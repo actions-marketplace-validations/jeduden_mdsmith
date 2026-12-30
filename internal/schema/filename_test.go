@@ -29,7 +29,7 @@ func TestDecodeFilenameField_StringSliceList(t *testing.T) {
 }
 
 func TestDecodeFilenameField_NilAndEmptyAreNoConstraint(t *testing.T) {
-	for _, v := range []any{nil, "", []any{}, []string{}, []string{""}} {
+	for _, v := range []any{nil, "", []any{}, []string{}} {
 		pats, err := DecodeFilenameField(v)
 		require.NoError(t, err)
 		assert.Nil(t, pats)
@@ -42,16 +42,63 @@ func TestDecodeFilenameField_EmptyListEntryRejected(t *testing.T) {
 	assert.Contains(t, err.Error(), "non-empty")
 }
 
+func TestDecodeFilenameField_StringSliceEmptyEntryRejected(t *testing.T) {
+	// []string with an empty entry is rejected, consistent with the []any path.
+	_, err := DecodeFilenameField([]string{"*.md", ""})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "non-empty")
+}
+
 func TestDecodeFilenameField_NonStringListEntryRejected(t *testing.T) {
 	_, err := DecodeFilenameField([]any{"ok.md", 42})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "filename must be a string or list of strings")
 }
 
+func TestDecodeFilenameList(t *testing.T) {
+	t.Run("any list", func(t *testing.T) {
+		got, err := decodeFilenameList([]any{"a.md", "b-*.md"})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"a.md", "b-*.md"}, got)
+	})
+	t.Run("string list", func(t *testing.T) {
+		got, err := decodeFilenameList([]string{"a.md"})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"a.md"}, got)
+	})
+	t.Run("empty is no constraint", func(t *testing.T) {
+		got, err := decodeFilenameList([]string{})
+		require.NoError(t, err)
+		assert.Nil(t, got)
+	})
+	t.Run("non-string entry", func(t *testing.T) {
+		_, err := decodeFilenameList([]any{42})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "got int in the list")
+	})
+	t.Run("empty entry", func(t *testing.T) {
+		_, err := decodeFilenameList([]string{""})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "non-empty")
+	})
+}
+
 func TestDecodeFilenameField_WrongTypeRejected(t *testing.T) {
 	_, err := DecodeFilenameField(42)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "filename must be a string or list of strings")
+}
+
+// An entry that is not a well-formed fmvar reference is a literal
+// glob, as it was before interpolation existed, on both list paths.
+func TestDecodeFilenameField_MalformedInterpInListIsLiteral(t *testing.T) {
+	const p = `.apm/\#(fmvar(my-key)).md`
+	got, err := DecodeFilenameField([]any{"ok.md", p})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ok.md", p}, got)
+	got, err = DecodeFilenameField([]string{"ok.md", p})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ok.md", p}, got)
 }
 
 func TestMatchFilename_NoConstraint(t *testing.T) {
@@ -104,4 +151,32 @@ func TestFilenameExpected_MultipleListsAll(t *testing.T) {
 	assert.Equal(t,
 		"filename matching one of globs [0-9]*_*.md, plan.md",
 		FilenameExpected([]string{"[0-9]*_*.md", "plan.md"}))
+}
+
+// resolveFilenamePatterns returns a list with no reference as-is,
+// without allocating. A list that has one resolves each entry in
+// place, keeping the plain siblings and their order around it, and
+// drops an entry whose reference does not resolve.
+func TestResolveFilenamePatterns_OnePassKeepsOrder(t *testing.T) {
+	plain := []string{"README.md", "*.txt"}
+	got, unresolved := resolveFilenamePatterns(plain, nil, false)
+	require.NoError(t, unresolved)
+	assert.Same(t, &plain[0], &got[0], "a plain list is returned as-is")
+	allocs := testing.AllocsPerRun(100, func() {
+		_, _ = resolveFilenamePatterns(plain, nil, false)
+	})
+	assert.Zero(t, allocs)
+
+	fm := map[string]any{"id": "rfc-7"}
+	got, unresolved = resolveFilenamePatterns([]string{
+		"README.md", `\#(fmvar(id))-notes.md`, `\#(fmvar(slug)).md`, "*.txt",
+	}, fm, false)
+	assert.Equal(t, []string{"README.md", "rfc-7-notes.md", "*.txt"}, got)
+	assert.ErrorContains(t, unresolved, "fmvar(slug)")
+
+	got, unresolved = resolveFilenamePatterns(
+		[]string{`\#(fmvar(slug)).md`}, fm, false)
+	assert.NotNil(t, got, "every entry dropped is an empty list, not nil")
+	assert.Empty(t, got)
+	assert.Error(t, unresolved)
 }

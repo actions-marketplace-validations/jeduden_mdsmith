@@ -7,8 +7,8 @@ import (
 	"github.com/jeduden/mdsmith/internal/checker"
 	"github.com/jeduden/mdsmith/internal/config"
 	"github.com/jeduden/mdsmith/internal/gitignore"
-	"github.com/jeduden/mdsmith/internal/lint"
 	"github.com/jeduden/mdsmith/internal/rule"
+	"github.com/jeduden/mdsmith/internal/runcache"
 )
 
 // effectiveCache memoizes effective rule configs by config signature for
@@ -52,7 +52,10 @@ type runResolve struct {
 	// work the allocation profile showed as per-file overhead. Reusing a
 	// configured rule across files is safe for the same reason the worker
 	// reuses its mdRules clones across files: a rule's Check holds no state
-	// between calls (see checker.ConfigureEnabledRules).
+	// that outlives one file — a rule.FileResetter has BeginFile called at
+	// each file boundary, and checker.ConfigureEnabledRules gives this
+	// worker its own clone of every such rule, so no other worker writes
+	// through the same pointer.
 	confCache map[string]configuredRules
 }
 
@@ -105,11 +108,11 @@ func (r *Runner) effectiveCached(
 // call only and never stored on r — a Runner re-used for a second
 // Run starts clean and cannot serve stale reads from the previous
 // corpus.
-func (r *Runner) runCacheForCall() *lint.RunCache {
+func (r *Runner) runCacheForCall() *runcache.Cache {
 	if r.RunCache != nil {
 		return r.RunCache
 	}
-	return lint.NewRunCache()
+	return runcache.New()
 }
 
 // cachedGitignore returns a *gitignore.Matcher for the given directory,

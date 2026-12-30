@@ -45,12 +45,29 @@ func runExport(args []string) int {
 		fmt.Fprintf(os.Stderr, "mdsmith: export requires a file argument\n")
 		return 2
 	case 1:
+		if code := refuseExportOverInput(posArgs[0], flags.output); code >= 0 {
+			return code
+		}
 		return doExport(posArgs[0], flags)
 	default:
 		fmt.Fprintf(os.Stderr,
 			"mdsmith: export takes a single file argument (got %d)\n", len(posArgs))
 		return 2
 	}
+}
+
+// refuseExportOverInput stops an export whose -o path is the file
+// being exported: the copy would replace its source, which export
+// never modifies. It shares outputIsInput with the check and fix
+// guard, so the two are compared by file identity: another spelling,
+// a link, or a case-insensitive file system cannot hide the match. It
+// prints a usage error and returns 2, or returns -1.
+func refuseExportOverInput(input, output string) int {
+	if output == "" || output == "-" || !outputIsInput(output, runInputs{files: []string{input}}) {
+		return -1
+	}
+	fmt.Fprintf(os.Stderr, "mdsmith: export: refusing --output %q: it is the file being exported\n", output)
+	return 2
 }
 
 // parseExportFlags binds the flagset and parses args. Returns
@@ -61,7 +78,7 @@ func parseExportFlags(args []string) (exportFlags, []string, int) {
 	var flags exportFlags
 	fs.StringVarP(&flags.configPath, "config", "c", "", "Override config file path")
 	fs.StringVarP(&flags.output, "output", "o", "",
-		"Write output to <path> instead of stdout")
+		"Write output to `path` instead of stdout; - is stdout")
 	fs.StringVar(&flags.maxInputSize, "max-input-size", "",
 		"Maximum file size to process (e.g. 2MB, 500KB, 0=unlimited)")
 	fs.BoolVar(&flags.fixStale, "fix", false,
@@ -110,13 +127,11 @@ func doExport(path string, flags exportFlags) int {
 		fmt.Fprintf(os.Stderr, "mdsmith: %v\n", err)
 		return 2
 	}
+	defer closeFileRoots(f)
 
 	out, diags := export.Export(f, exportMode(flags), rules)
 	if len(diags) > 0 {
-		if code := formatDiagnostics(diags, "text", false); code != 0 {
-			return code
-		}
-		return 1
+		return failWithDiagnostics(diags)
 	}
 	if err := writeExportOutput(flags.output, out); err != nil {
 		fmt.Fprintf(os.Stderr, "mdsmith: %v\n", err)
@@ -130,8 +145,9 @@ func doExport(path string, flags exportFlags) int {
 // resolves the effective rule config from .mdsmith.yml kinds and
 // overrides (and any front-matter `kinds:`), then returns the set of
 // directive rules to consult for staleness/regeneration. Each
-// returned rule is a clone with its per-file settings applied via
-// checker.ConfigureRule, and disabled rules are excluded — matching
+// returned rule has its per-file settings applied via
+// checker.ConfigureRule (a clone when it has settings; see
+// configuredEnabledRules), and disabled rules are excluded — matching
 // `mdsmith check`/`fix` so a directive turned off in `.mdsmith.yml`
 // neither flags a stale body nor gets regenerated on `--fix`.
 //
@@ -144,6 +160,29 @@ func prepareExportFile(
 ) (*lint.File, []rule.Rule, error) {
 	f, _ := lint.NewFileFromSource(path, source, frontMatterEnabled(cfg)) // never errors today
 	f.MaxInputBytes = maxBytes
+	// Match engine.Runner.processFile so staleness diagnostics inside
+	// an outer include/catalog body are suppressed: the host file is
+	// not responsible for those bytes.
+	f.GeneratedRanges = gensection.FindAllGeneratedRanges(f)
+
+	all := rule.All()
+	effective, err := effectiveExportConfig(cfg, path, f.FrontMatter, all)
+	if err != nil {
+		return nil, nil, err
+	}
+	rules, err := configuredEnabledRules(all, effective)
+	if err != nil {
+		return nil, nil, err
+	}
+	wireExportFS(f, path, cfgPath)
+	return f, rules, nil
+}
+
+// wireExportFS opens f's directory and project roots and sets its
+// gitignore hook. It runs after prepareExportFile's last error return,
+// so a failed prepare holds no root; the caller closes them with
+// closeFileRoots.
+func wireExportFS(f *lint.File, path, cfgPath string) {
 	dir := filepath.Dir(path)
 	f.FS = lint.OpenRootFS(dir)
 	gitignoreDir := dir
@@ -161,21 +200,14 @@ func prepareExportFile(
 	f.GitignoreFunc = func() *gitignore.Matcher {
 		return gitignore.NewMatcher(gitignoreDir)
 	}
-	// Match engine.Runner.processFile so staleness diagnostics inside
-	// an outer include/catalog body are suppressed: the host file is
-	// not responsible for those bytes.
-	f.GeneratedRanges = gensection.FindAllGeneratedRanges(f)
+}
 
-	all := rule.All()
-	effective, err := effectiveExportConfig(cfg, path, f.FrontMatter, all)
-	if err != nil {
-		return nil, nil, err
-	}
-	rules, err := configuredEnabledRules(all, effective)
-	if err != nil {
-		return nil, nil, err
-	}
-	return f, rules, nil
+// closeFileRoots closes the roots a command opened for f through
+// lint.OpenRootFS: f.FS and f.RootFS. When both name one handle (a file
+// at the project root) the second Close is a harmless no-op.
+func closeFileRoots(f *lint.File) {
+	lint.CloseFS(f.FS)
+	lint.CloseFS(f.RootFS)
 }
 
 // effectiveExportConfig parses front-matter kinds/fields (with the
@@ -223,9 +255,13 @@ func exportFrontMatterFields(
 	return fields, nil
 }
 
-// configuredEnabledRules clones+configures every enabled rule via
-// checker.ConfigureRule, the same path fix.Fixer.fixableRules uses.
-// A settings-apply error short-circuits the export with a clear
+// configuredEnabledRules configures every enabled rule via
+// checker.ConfigureRule, one rule at a time, cloning only rules that
+// have settings. Unlike checker.ConfigureEnabledRules (which
+// fix.Fixer.fixableRules uses), it does not clone a rule.FileResetter
+// that has no settings: export is a one-shot, single-goroutine CLI
+// path, so no two callers share that state. A settings-apply error
+// short-circuits the export with a clear
 // message rather than silently dropping the rule.
 func configuredEnabledRules(
 	all []rule.Rule, effective map[string]config.RuleCfg,
@@ -262,11 +298,12 @@ func exportMode(flags exportFlags) export.Mode {
 }
 
 // writeExportOutput writes data to a file at path, or to stdout when
-// path is empty. A stdout write failure is treated as fatal because
-// the caller has no other channel to surface it; an os.Stdout.Write
+// path is empty or "-" (the -o value that means stdout for check and
+// fix too). A stdout write failure is treated as fatal because the
+// caller has no other channel to surface it; an os.Stdout.Write
 // failure is theoretical and not exercised by tests.
 func writeExportOutput(path string, data []byte) error {
-	if path == "" {
+	if path == "" || path == "-" {
 		_, err := os.Stdout.Write(data)
 		return err
 	}

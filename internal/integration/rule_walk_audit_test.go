@@ -47,6 +47,7 @@ import (
 	"github.com/jeduden/mdsmith/internal/config"
 	"github.com/jeduden/mdsmith/internal/lint"
 	"github.com/jeduden/mdsmith/internal/rule"
+	"github.com/jeduden/mdsmith/internal/runcache"
 	gmast "github.com/jeduden/mdsmith/pkg/goldmark/ast"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/tools/go/packages"
@@ -254,7 +255,7 @@ func runRuleForAudit(tb testing.TB, r rule.Rule, in auditProbeInput, src []byte,
 	require.NoError(tb, err, "parsing %s fixture %s", r.ID(), in.label)
 	f.FS = allocBudgetFS()
 	f.RootDir = "."
-	f.RunCache = lint.NewRunCache()
+	f.RunCache = runcache.New()
 	if nilAST {
 		f.AST = nil
 	}
@@ -519,7 +520,7 @@ func loadBadFixtureInputs(t *testing.T, dir string) []auditProbeInput {
 	for _, p := range paths {
 		raw, err := os.ReadFile(p) //nolint:gosec // test fixture path
 		require.NoError(t, err)
-		settings, _, content := parseFixtureFrontMatter(t, raw, false)
+		settings, _, content, _ := parseFixtureFrontMatter(t, raw, false)
 		inputs = append(inputs, auditProbeInput{
 			label:    filepath.Base(p),
 			settings: settings,

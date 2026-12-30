@@ -7,13 +7,13 @@
 package uniquefrontmatter
 
 import (
-	"bytes"
 	"fmt"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/bmatcuk/doublestar/v4"
@@ -22,6 +22,7 @@ import (
 	"github.com/jeduden/mdsmith/internal/lint"
 	"github.com/jeduden/mdsmith/internal/rule"
 	"github.com/jeduden/mdsmith/internal/rules/settings"
+	"github.com/jeduden/mdsmith/internal/runcache"
 	"github.com/jeduden/mdsmith/internal/yamlutil"
 )
 
@@ -56,8 +57,8 @@ func (r *Rule) Category() string { return "structural" }
 // file line of the field, and the first path holding the value.
 type pathEntry struct {
 	value     string
-	line      int
 	firstPath string
+	line      int
 }
 
 // scopeIndex maps each in-scope file whose value repeats an earlier
@@ -85,6 +86,11 @@ type scopeIndex struct {
 	exclude []string
 }
 
+// RunCache detects ScopeInvalidator by runtime type assertion, so a
+// signature drift would silently fall back to dropping the index on
+// every edit; this assertion turns that drift into a compile error.
+var _ runcache.ScopeInvalidator = (*scopeIndex)(nil)
+
 // hostKey returns f.Path in the index's key space; see the
 // scopeIndex comment. An unresolvable host returns "" and misses
 // the index, the fail-open posture MDS027 uses for unmappable
@@ -103,7 +109,7 @@ func (s *scopeIndex) hostKey(f *lint.File) string {
 	return filepath.Clean(p)
 }
 
-// MatchesInvalidatedPath implements lint.ScopeInvalidator. In-root
+// MatchesInvalidatedPath implements runcache.ScopeInvalidator. In-root
 // paths match by the scope's globs. Paths the matcher cannot relate
 // to the root — Rel errors and dot-dot escapes, e.g. a macOS /tmp
 // workspace root receiving /private/tmp document paths — return
@@ -147,9 +153,8 @@ func (r *Rule) Check(f *lint.File) []lint.Diagnostic {
 		Column:   1,
 		RuleID:   r.ID(),
 		RuleName: r.Name(),
-		Message: fmt.Sprintf(
-			"front-matter %q: value %s already used by %s",
-			r.Field, e.value, e.firstPath),
+		Message: "front-matter " + strconv.Quote(r.Field) +
+			": value " + e.value + " already used by " + e.firstPath,
 	}}
 }
 
@@ -298,9 +303,7 @@ func (r *Rule) fieldValue(
 	if prefix == nil {
 		return "", 0, false
 	}
-	delim := []byte("---\n")
-	body := bytes.TrimSuffix(bytes.TrimPrefix(prefix, delim), delim)
-	doc, err := yamlutil.UnmarshalNodeSafe(body)
+	doc, err := yamlutil.UnmarshalNodeSafe(lint.FrontMatterYAML(prefix))
 	if err != nil {
 		return "", 0, false
 	}

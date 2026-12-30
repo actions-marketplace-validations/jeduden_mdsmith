@@ -1,7 +1,6 @@
 package config
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/jeduden/mdsmith/internal/convention"
 	"github.com/jeduden/mdsmith/internal/yamlutil"
-	"gopkg.in/yaml.v3"
 )
 
 // conventionFilesDir is the directory under the workspace root that
@@ -64,12 +62,9 @@ func discoverConventions(workspaceDir string) (map[string]discoveredConvention, 
 		return nil, fmt.Errorf("reading %s: %w", conventionFilesDir, err)
 	}
 
-	// Sort so error messages and the resulting map iteration produce
-	// a deterministic order across runs and platforms.
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Name() < entries[j].Name()
-	})
-
+	// No re-sort: os.ReadDir already returns the entries sorted by
+	// filename, so the loop below reports the first offending file, and
+	// names both files of a .yaml/.yml collision, in a fixed order.
 	result := make(map[string]discoveredConvention, len(entries))
 	// Track which extension supplied each basename so a later `.yml`
 	// colliding with an earlier `.yaml` (or vice versa) can be
@@ -207,13 +202,8 @@ func parseConventionFile(path string) (UserConvention, error) {
 	if err != nil {
 		return UserConvention{}, fmt.Errorf("reading %s: %w", path, err)
 	}
-	if err := yamlutil.RejectYAMLAliases(data); err != nil {
-		return UserConvention{}, fmt.Errorf("parsing %s: %w", path, err)
-	}
 	var body UserConvention
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.KnownFields(true)
-	if err := dec.Decode(&body); err != nil {
+	if err := yamlutil.UnmarshalStrictSafe(data, &body); err != nil {
 		// An empty, whitespace-only, or comments-only file decodes to
 		// io.EOF (no YAML node). A convention with no body can't be
 		// validated downstream (applyConvention requires a flavor), so

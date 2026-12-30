@@ -19,32 +19,33 @@ header: |
   |---------|-------------|
 row: "| [`{command}`]({filename}) | {summary} |"
 ?>
-| Command                                       | Description                                                                                                                                                                                                                                       |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`check`](cli/check.md)                       | Lint Markdown files for style issues.                                                                                                                                                                                                             |
-| [`deps`](cli/deps.md)                         | List a file's dependency-graph edges (includes, links, catalogs, builds).                                                                                                                                                                         |
-| [`export`](cli/export.md)                     | Write a portable, directive-free copy of a Markdown file.                                                                                                                                                                                         |
-| [`extract`](cli/extract.md)                   | Emit a schema-conformant Markdown file as a JSON/YAML/msgpack data tree.                                                                                                                                                                          |
-| [`fix`](cli/fix.md)                           | Auto-fix lint issues in Markdown files in place.                                                                                                                                                                                                  |
-| [`help`](cli/help.md)                         | Show built-in documentation for rules, metrics, and concept pages.                                                                                                                                                                                |
-| [`init`](cli/init.md)                         | Write `.mdsmith.yml` from the built-in defaults, a `--starter` scaffold, or a `--from-markdownlint` conversion; add curated `.mdsmith/` bundles with `--add`; `--force` overwrites an existing config and `--list` prints every starter and pack. |
-| [`kinds`](cli/kinds.md)                       | Inspect declared file kinds and resolve effective rule config per file.                                                                                                                                                                           |
-| [`list`](cli/list.md)                         | Selection-style commands that walk the workspace and emit matches.                                                                                                                                                                                |
-| [`list backlinks`](cli/backlinks.md)          | List workspace links that point at a file.                                                                                                                                                                                                        |
-| [`list query`](cli/query.md)                  | Select Markdown files by a CUE expression on front matter.                                                                                                                                                                                        |
-| [`lsp`](cli/lsp.md)                           | Run a Language Server Protocol server on stdio for editor integrations.                                                                                                                                                                           |
-| [`merge-driver`](cli/merge-driver.md)         | Git merge driver that resolves conflicts inside generated sections.                                                                                                                                                                               |
-| [`metrics`](cli/metrics.md)                   | Get, list, and rank shared Markdown metrics (file length, token estimate, readability, …).                                                                                                                                                        |
-| [`pre-merge-commit`](cli/pre-merge-commit.md) | Install / manage a pre-merge-commit hook that runs `mdsmith fix` after a merge.                                                                                                                                                                   |
-| [`rename`](cli/rename.md)                     | Rename a heading or link-reference label and rewrite every dependent edit.                                                                                                                                                                        |
-| [`trust`](cli/trust.md)                       | Review the .mdsmith.yml diff since it was last trusted and update the build trust marker on this clone.                                                                                                                                           |
-| [`version`](cli/version.md)                   | Print the mdsmith build version and exit.                                                                                                                                                                                                         |
+| Command                                       | Description                                                                                                                                                                                                                                                                                                                                                             |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`check`](cli/check.md)                       | Lint Markdown files for style issues.                                                                                                                                                                                                                                                                                                                                   |
+| [`deps`](cli/deps.md)                         | List a file's dependency-graph edges (includes, links, catalogs, builds).                                                                                                                                                                                                                                                                                               |
+| [`export`](cli/export.md)                     | Write a portable, directive-free copy of a Markdown file.                                                                                                                                                                                                                                                                                                               |
+| [`extract`](cli/extract.md)                   | Emit a schema-conformant Markdown file as a JSON/YAML/msgpack data tree.                                                                                                                                                                                                                                                                                                |
+| [`fix`](cli/fix.md)                           | Auto-fix lint issues in Markdown files in place.                                                                                                                                                                                                                                                                                                                        |
+| [`help`](cli/help.md)                         | Show built-in documentation for rules, metrics, and concept pages.                                                                                                                                                                                                                                                                                                      |
+| [`init`](cli/init.md)                         | Write `.mdsmith.yml` from the built-in defaults, a `--starter` scaffold, or a `--from-markdownlint` conversion; add curated `.mdsmith/` bundles with `--add`; `--force` overwrites an existing config and `--list` prints every starter and pack.                                                                                                                       |
+| [`kinds`](cli/kinds.md)                       | Inspect declared file kinds and resolve effective rule config per file.                                                                                                                                                                                                                                                                                                 |
+| [`list`](cli/list.md)                         | Selection-style commands that walk the workspace and emit matches.                                                                                                                                                                                                                                                                                                      |
+| [`list backlinks`](cli/backlinks.md)          | List workspace links that point at a file.                                                                                                                                                                                                                                                                                                                              |
+| [`list query`](cli/query.md)                  | Select Markdown files by a CUE expression on front matter.                                                                                                                                                                                                                                                                                                              |
+| [`lsp`](cli/lsp.md)                           | Run a Language Server Protocol server on stdio for editor integrations.                                                                                                                                                                                                                                                                                                 |
+| [`merge-driver`](cli/merge-driver.md)         | Git merge driver that resolves conflicts inside generated sections.                                                                                                                                                                                                                                                                                                     |
+| [`metrics`](cli/metrics.md)                   | Get, list, and rank shared Markdown metrics (file length, token estimate, readability, …).                                                                                                                                                                                                                                                                              |
+| [`move`](cli/move.md)                         | Move a Markdown file or another workspace file such as an image and rewrite every reference to it — incoming links and ref-def destinations, a moved Markdown file's own outbound relative links, and wikilinks when the basename changes (`[[stem]]` for Markdown, typed `![[name.ext]]` for other files) — staging the rename with `git mv` when the file is tracked. |
+| [`pre-merge-commit`](cli/pre-merge-commit.md) | Install / manage a pre-merge-commit hook that runs `mdsmith fix` after a merge.                                                                                                                                                                                                                                                                                         |
+| [`rename`](cli/rename.md)                     | Retitle a heading or rename a link-reference label and rewrite every dependent edit; the kind is auto-detected or forced with `--as`, and a path-shaped request is steered to `mdsmith move`.                                                                                                                                                                           |
+| [`trust`](cli/trust.md)                       | Review the .mdsmith.yml diff since it was last trusted and update the build trust marker on this clone.                                                                                                                                                                                                                                                                 |
+| [`version`](cli/version.md)                   | Print the mdsmith build version and exit.                                                                                                                                                                                                                                                                                                                               |
 <?/catalog?>
 
 The `check`, `fix`, and `query` commands accept file
 paths, directories, and glob patterns as positional
 arguments. `check` and `query` also accept `-` to read
-from stdin.
+from stdin; `check` refuses `-` next to file arguments.
 
 With no file arguments:
 
@@ -129,7 +130,24 @@ Per-command exits may vary; see the per-command pages.
 
 ## Output
 
-Lint output goes to **stderr**. Format:
+Lint output goes to **stderr** by default. `check` and
+`fix` take `-o <path>` to write their report (diagnostics
+and the stats line) to a file, or `-o -` to write it to
+**stdout**. Runtime errors stay on stderr on every route;
+see [`mdsmith check`](cli/check.md#report-output). A clean
+`json` run prints `[]`. `-q` silences the terminal, but
+an `-o <path>` file still gets the full report. An `-o`
+path that is, or would be, one of the inputs is
+refused with exit `2`.
+
+Text output is colored only when it goes to a terminal.
+On `check` and `fix`, `--color=always` or
+`--color=never` (`--no-color`) overrides that. With no
+color flag, a non-empty `NO_COLOR` turns color off, and
+otherwise a non-empty `FORCE_COLOR` other than `0`
+turns it on, except in an `-o <path>` file.
+See [Color](cli/check.md#color) for the full order.
+Format:
 
 **text** (default):
 

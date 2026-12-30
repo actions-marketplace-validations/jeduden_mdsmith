@@ -7,6 +7,7 @@ import (
 	"math"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/jeduden/mdsmith/internal/lint"
 	vlog "github.com/jeduden/mdsmith/internal/log"
 	"github.com/jeduden/mdsmith/internal/rule"
+	"github.com/jeduden/mdsmith/internal/runcache"
 )
 
 // sourceBufPool recycles the per-file source-read buffer across the
@@ -28,10 +30,13 @@ import (
 // on a `mdsmith check` run (~10% of alloc_space on the repo corpus).
 // lintFile draws one *[]byte here, reads the file into it via
 // bytelimit.ReadFileLimitedInto, and returns it from the same release()
-// closure that recycles the parse arena: the File, its Lines, and any
-// output aliasing Source are all dead by then. Buffers are resliced to
-// zero length before going back so a single large file does not pin
-// megabytes; their (possibly grown) capacity is reused on the next draw.
+// closure that recycles the parse arena, once the File and its Lines
+// are dead. The one output that can still alias Source is a
+// diagnostic's SourceLines (zero-copy views, see
+// checker.PopulateSourceContext); release copies those out first
+// (detachSourceLines). Buffers are resliced to zero length before going
+// back so a single large file does not pin megabytes; their (possibly
+// grown) capacity is reused on the next draw.
 //
 // Only lintFile uses this. RunSource (LSP ParseCache), RunCache target
 // loads, and mdsmith export keep the plain allocating read because
@@ -73,6 +78,15 @@ type Runner struct {
 	// ignores this field and continues to derive FS from filepath.Dir
 	// per file.
 	SourceFS fs.FS
+	// RootFS, when non-nil, is a view of RootDir the runner's caller
+	// owns and lends: RunSource sets it as lint.File.RootFS instead of
+	// opening a root of its own, and never closes it. A caller that
+	// installs a ParseCache lends one, since a cached File outlives the
+	// call and the runner could not close a root it opened for it. With
+	// none, RunSource opens a root and closes it when the call ends, and
+	// a RootDir runner then bypasses its ParseCache. Run() ignores this
+	// field.
+	RootFS fs.FS
 	// Concurrency controls how many files Run lints in parallel.
 	// Zero or negative means "use runtime.GOMAXPROCS"; 1 forces the
 	// sequential path; n>1 uses n workers. The worker count is
@@ -107,7 +121,7 @@ type Runner struct {
 	// for one process). Callers with a long-lived process — the LSP
 	// — install a shared instance so it survives across runLint
 	// calls and call its Invalidate seam on document edits.
-	RunCache *lint.RunCache
+	RunCache *runcache.Cache
 	// BlockOnlyParse, when true, makes lintFile parse only goldmark's
 	// block phase (lint.NewFileBlockOnlyPooled) instead of the full
 	// parse, so no inline nodes are built. It is a measurement-only
@@ -330,7 +344,7 @@ func resolveIntraFileWorkers(setting, fileWorkers int) int {
 // cache is the run-scoped read cache resolved by the caller; every
 // File built by lintFile receives it so directives in different host
 // files share one read per target across the pass.
-func (r *Runner) runFiles(work []string, cache *lint.RunCache) []fileOutcome {
+func (r *Runner) runFiles(work []string, cache *runcache.Cache) []fileOutcome {
 	outcomes := make([]fileOutcome, len(work))
 	workers := ResolveWorkers(r.Concurrency, len(work))
 	intraCap := resolveIntraFileWorkers(r.IntraFileConcurrency, workers)
@@ -400,7 +414,7 @@ func cloneRules(rules []rule.Rule) []rule.Rule {
 // Runner.IntraFileConcurrency. cache is installed on the per-File so
 // catalog/include rules share one target read across every host file in
 // this pass.
-func (r *Runner) lintFile(path string, intraFileCap int, cache *lint.RunCache, rr runResolve) (out fileOutcome) {
+func (r *Runner) lintFile(path string, intraFileCap int, cache *runcache.Cache, rr runResolve) (out fileOutcome) {
 	// Registered first so it runs last: out.log is set by the log defer before this fires.
 	defer func() {
 		if rv := recover(); rv != nil {
@@ -418,14 +432,14 @@ func (r *Runner) lintFile(path string, intraFileCap int, cache *lint.RunCache, r
 		flog = &vlog.Logger{Enabled: true, W: &buf}
 		defer func() { out.log = bytes.Clone(buf.Bytes()) }()
 	}
-	flog.Printf("file: %s", path)
+	logFile(flog, path)
 
 	// Draw a pooled source buffer and read the file into it. The buffer
-	// rides the same lifetime boundary as the parse arena: it is returned
-	// from the release() closure below, after Check has copied every
-	// diagnostic out and the File (its Source/Lines aliasing this buffer)
-	// is dead. On the read-error path nothing aliases the buffer yet, so
-	// return it immediately.
+	// rides the same lifetime boundary as the parse arena: the deferred
+	// release below returns it once the File (its Source/Lines aliasing
+	// this buffer) is dead and the diagnostics' SourceLines have been
+	// copied out of it. On the read-error path nothing aliases the buffer
+	// yet, so return it immediately.
 	bufp := sourceBufPool.Get().(*[]byte)
 	source, err := bytelimit.ReadFileLimitedInto(path, bufp, r.MaxInputBytes)
 	if err != nil {
@@ -456,7 +470,7 @@ func (r *Runner) lintFile(path string, intraFileCap int, cache *lint.RunCache, r
 	// The pooled parse recycles AST slab memory across files. lintFile
 	// is the documented lifetime boundary: the File and everything
 	// aliasing its arena die before the deferred release — diagnostics
-	// only carry copied strings and ints, and the RunCache stores
+	// hold no arena memory, and the RunCache stores
 	// Files parsed through its own unpooled path. RunSource (LSP,
 	// stdin) deliberately stays on the unpooled constructor because
 	// its Files outlive the call via the ParseCache.
@@ -465,9 +479,11 @@ func (r *Runner) lintFile(path string, intraFileCap int, cache *lint.RunCache, r
 	// and the file has no directives), the goldmark parse is skipped: the
 	// File is built lines-only and there is no arena to release.
 	//
-	// release() recycles both the arena slabs and the source buffer:
-	// the buffer is resliced to zero length so a single large file does
-	// not pin its grown capacity in the pool forever.
+	// release recycles both the arena slabs and the source buffer. It
+	// first copies the diagnostics' SourceLines out of the buffer: they
+	// are zero-copy views and would otherwise show the next file's
+	// bytes. The buffer is resliced to zero length so a single large
+	// file does not pin its grown capacity in the pool forever.
 	var f *lint.File
 	releaseArena := func() {}
 	if r.layer0SkipEligible(source, rr.mdRules, effective) {
@@ -481,13 +497,15 @@ func (r *Runner) lintFile(path string, intraFileCap int, cache *lint.RunCache, r
 	} else {
 		f, releaseArena = r.pooledFileConstructor(source)(path, source, r.StripFrontMatter)
 	}
-	release := func() {
+	defer func() {
 		releaseArena()
+		detachSourceLines(out.diags)
 		*bufp = (*bufp)[:0]
 		sourceBufPool.Put(bufp)
-	}
-	defer release()
-	r.configureFile(f, path, cache)
+	}()
+	// configureFile runs now; only the root close it returns is
+	// deferred, so the file's roots stay open for the whole check.
+	defer r.configureFile(f, path, cache)()
 
 	// Generated-section ranges come from a PI walk over the AST. A
 	// parse-skipped File (AST nil) is, by gate construction, free of
@@ -507,6 +525,41 @@ func (r *Runner) lintFile(path string, intraFileCap int, cache *lint.RunCache, r
 	// across files that hit the same cache entry is safe. It is nil on
 	// every well-formed config (the common path).
 	return fileOutcome{diags: diags, errs: cfgErrs}
+}
+
+// detachSourceLines replaces each diagnostic's SourceLines, zero-copy
+// views of the file's pooled source buffer, with owned copies so
+// lintFile can recycle the buffer. Only the context windows are copied,
+// never the whole file.
+func detachSourceLines(diags []lint.Diagnostic) {
+	for i := range diags {
+		if len(diags[i].SourceLines) > 0 {
+			diags[i].SourceLines = cloneLines(diags[i].SourceLines)
+		}
+	}
+}
+
+// cloneLines returns owned copies of lines in two allocations: the text
+// is joined into one string, and each returned element is a substring
+// of it. The result shares no memory with the input.
+func cloneLines(lines []string) []string {
+	n := 0
+	for _, l := range lines {
+		n += len(l)
+	}
+	var b strings.Builder
+	b.Grow(n)
+	for _, l := range lines {
+		b.WriteString(l)
+	}
+	joined := b.String()
+	out := make([]string, len(lines))
+	off := 0
+	for k, l := range lines {
+		out[k] = joined[off : off+len(l)]
+		off += len(l)
+	}
+	return out
 }
 
 // checkWithForeignRegions extends f.GeneratedRanges with the foreign-
@@ -533,28 +586,49 @@ func populateGeneratedRanges(f *lint.File) {
 	}
 }
 
+// logFile logs the "file:" line only when l is enabled: Printf takes
+// ...any, so an unguarded call boxes path on every file even with -v off.
+func logFile(l *vlog.Logger, path string) {
+	if l.Enabled {
+		l.Printf("file: %s", path)
+	}
+}
+
 // configureFile wires the per-run filesystem references, gitignore, and
 // read-cache onto f. Extracted from lintFile to keep that function under the
 // statement-count threshold enforced by the funlen linter.
-func (r *Runner) configureFile(f *lint.File, path string, cache *lint.RunCache) {
+//
+// It returns a func that closes the roots it opened (f.FS and, for a
+// file below RootDir, f.RootFS). lintFile owns them: the File is never
+// published past the call, so it closes them once the check ends.
+func (r *Runner) configureFile(f *lint.File, path string, cache *runcache.Cache) (closeRoots func()) {
 	f.MaxInputBytes = r.MaxInputBytes
 	f.RunCache = cache
 	dir := filepath.Dir(path)
-	f.FS = lint.OpenRootFS(dir)
+	dirFS := lint.OpenRootFS(dir)
+	f.FS = dirFS
+	var rootFS lint.RootFS
 	gitignoreDir := dir
 	if r.RootDir != "" {
+		f.RootDir = r.RootDir
 		if dir == r.RootDir {
 			// Reuse the already-opened FS; avoid a second os.OpenRoot for the same dir.
-			f.RootDir = r.RootDir
 			f.RootFS = f.FS
 		} else {
-			f.SetRootDir(r.RootDir)
+			rootFS = lint.OpenRootFS(r.RootDir)
+			f.RootFS = rootFS
 		}
 		gitignoreDir = r.RootDir
 	}
 	gd := gitignoreDir // capture for closure
 	f.GitignoreFunc = func() *gitignore.Matcher {
 		return r.cachedGitignore(gd)
+	}
+	return func() {
+		_ = dirFS.Close()
+		if rootFS != nil {
+			_ = rootFS.Close()
+		}
 	}
 }
 
@@ -665,9 +739,10 @@ func (r *Runner) runSource(path string, source []byte, version int, useParseCach
 		return res
 	}
 
-	r.log().Printf("file: %s", path)
+	logFile(r.log(), path)
 
-	f, err := r.parseForSource(path, source, version, useParseCache)
+	f, release, err := r.parseForSource(path, source, version, useParseCache)
+	defer release()
 	if err != nil {
 		res.Errors = append(res.Errors, fmt.Errorf("parsing %q: %w", path, err))
 		return res
@@ -700,21 +775,48 @@ func (r *Runner) runSource(path string, source []byte, version int, useParseCach
 // rejection inside ParseCache.Put keeps an older parse landing late
 // from clobbering a newer cached value or re-filling a just-cleared
 // slot.
-func (r *Runner) parseForSource(path string, source []byte, version int, useParseCache bool) (*lint.File, error) {
-	if useParseCache && r.ParseCache != nil {
+//
+// The returned release closes the project root populateFileFields
+// opened for a fresh parse that no ParseCache keeps; the caller calls it
+// once the check ends. Only a File holding no root of the call's own is
+// cached: with a RootDir but no lent RootFS the parse opens one that
+// nothing could close while the cache keeps the File, so that runner
+// parses uncached. A cache hit opened nothing, so release is a no-op.
+func (r *Runner) parseForSource(
+	path string, source []byte, version int, useParseCache bool,
+) (f *lint.File, release func(), err error) {
+	cached := useParseCache && r.ParseCache != nil && (r.RootFS != nil || r.RootDir == "")
+	if cached {
 		if f, ok := r.ParseCache.Get(path, version); ok {
-			return f, nil
+			return f, keepRoot, nil
 		}
 	}
-	f, err := lint.NewFileFromSource(path, source, r.StripFrontMatter)
+	release = keepRoot
+	f, err = lint.NewFileFromSource(path, source, r.StripFrontMatter)
 	if err == nil {
-		r.populateFileFields(f, path)
-		if useParseCache && r.ParseCache != nil {
-			r.ParseCache.Put(path, version, f)
-		}
+		release = r.publishParse(f, path, version, cached)
 	}
-	return f, err
+	return f, release, err
 }
+
+// publishParse populates a freshly parsed f and, when cached, stores it
+// in the ParseCache. It returns the release for the root it opened: a
+// close when the File stays with this call, else keepRoot.
+func (r *Runner) publishParse(f *lint.File, path string, version int, cached bool) func() {
+	opened := r.populateFileFields(f, path)
+	if cached {
+		r.ParseCache.Put(path, version, f)
+		return keepRoot
+	}
+	if opened == nil {
+		return keepRoot
+	}
+	return func() { _ = opened.Close() }
+}
+
+// keepRoot is parseForSource's release when it opened no root the
+// caller must close.
+func keepRoot() {}
 
 // populateFileFields sets the Runner-derived state on f that
 // downstream checks rely on: MaxInputBytes, RunCache, FS, RootDir,
@@ -722,7 +824,10 @@ func (r *Runner) parseForSource(path string, source []byte, version int, usePars
 // Factored out of runSource so parseForSource can call it once
 // before the *File is published to the parse cache — see that
 // method's comment for the racing-readers argument.
-func (r *Runner) populateFileFields(f *lint.File, path string) {
+//
+// It returns the project root it opened for f.RootFS, or nil when it
+// opened none (a lent Runner.RootFS, or no RootDir).
+func (r *Runner) populateFileFields(f *lint.File, path string) (opened lint.RootFS) {
 	f.MaxInputBytes = r.MaxInputBytes
 	f.RunCache = r.runCacheForCall()
 	if r.SourceFS != nil {
@@ -738,7 +843,7 @@ func (r *Runner) populateFileFields(f *lint.File, path string) {
 	gitignoreDir := ""
 	switch {
 	case r.RootDir != "":
-		f.SetRootDir(r.RootDir)
+		opened = r.setRootFS(f)
 		gitignoreDir = r.RootDir
 	case filepath.IsAbs(path):
 		gitignoreDir = filepath.Dir(path)
@@ -763,6 +868,21 @@ func (r *Runner) populateFileFields(f *lint.File, path string) {
 	// is published to the parse cache, so the read-only diagnostic pass
 	// (runSourceCheckRules) never has to mutate the shared File.
 	foreignregion.AppendRanges(f, r.Config, path)
+	return opened
+}
+
+// setRootFS points f at RootDir: through the RootFS the caller lends
+// when set, else through a root it opens and returns for the caller to
+// close.
+func (r *Runner) setRootFS(f *lint.File) lint.RootFS {
+	f.RootDir = r.RootDir
+	if r.RootFS != nil {
+		f.RootFS = r.RootFS
+		return nil
+	}
+	root := lint.OpenRootFS(r.RootDir)
+	f.RootFS = root
+	return root
 }
 
 // runSourceCheckRules wraps the post-parse check pipeline for

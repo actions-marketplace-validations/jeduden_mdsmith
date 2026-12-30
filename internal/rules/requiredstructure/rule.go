@@ -3,6 +3,7 @@ package requiredstructure
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -17,16 +18,17 @@ import (
 	"github.com/jeduden/mdsmith/internal/bytelimit"
 	"github.com/jeduden/mdsmith/internal/fieldinterp"
 	"github.com/jeduden/mdsmith/internal/lint"
+	"github.com/jeduden/mdsmith/internal/mdfence"
 	"github.com/jeduden/mdsmith/internal/oscompat"
 	"github.com/jeduden/mdsmith/internal/piparser"
 	"github.com/jeduden/mdsmith/internal/placeholders"
 	"github.com/jeduden/mdsmith/internal/rule"
 	"github.com/jeduden/mdsmith/internal/rules/astutil"
 	rulesettings "github.com/jeduden/mdsmith/internal/rules/settings"
+	"github.com/jeduden/mdsmith/internal/runcache"
 	"github.com/jeduden/mdsmith/internal/schema"
 	"github.com/jeduden/mdsmith/internal/yamlutil"
 	"github.com/jeduden/mdsmith/pkg/goldmark/ast"
-	"gopkg.in/yaml.v3"
 )
 
 func init() {
@@ -69,10 +71,26 @@ type SchemaSource struct {
 // PathPattern records a kind's `path-pattern:` constraint: the kind
 // that declared it and the glob the workspace-relative path of every
 // file in the kind must match. Populated by the config merge layer
-// from KindBody.PathPattern.
+// from KindBody.PathPattern. Build one with newPathPattern so the
+// derived fields are set.
 type PathPattern struct {
 	Kind    string
-	Pattern string
+	Pattern string // as the author wrote it; diagnostics quote this
+
+	// match is Pattern in the form it is matched in, and interp
+	// reports whether that form carries a `\#(fmvar(...))`
+	// reference (schema.PathPatternMatchForm). Both depend only on
+	// the pattern, so they are computed once here rather than for
+	// every file on the check hot path.
+	match  string
+	interp bool
+}
+
+// newPathPattern builds the PathPattern for one kind's
+// `path-pattern:`, deriving its match form once.
+func newPathPattern(kind, pattern string) PathPattern {
+	match, interp := schema.PathPatternMatchForm(pattern)
+	return PathPattern{Kind: kind, Pattern: pattern, match: match, interp: interp}
 }
 
 // ID implements rule.Rule.
@@ -503,12 +521,15 @@ func parsePathPatterns(v any) ([]PathPattern, error) {
 		// so an unmatched bracket or other syntax error surfaces as
 		// a config error instead of an MDS020 diagnostic on every
 		// file assigned to the kind.
-		if !doublestar.ValidatePattern(filepath.ToSlash(pat)) {
+		// PathPatternSyntaxForm swaps each `\#(fmvar(...))` reference
+		// for a `?*` wildcard, since a reference resolves per document
+		// and its own bytes are not glob syntax.
+		if !doublestar.ValidatePattern(schema.PathPatternSyntaxForm(pat)) {
 			return nil, fmt.Errorf(
 				"path-patterns[%d].pattern %q is not a valid doublestar glob",
 				i, pat)
 		}
-		out = append(out, PathPattern{Kind: kind, Pattern: pat})
+		out = append(out, newPathPattern(kind, pat))
 	}
 	return out, nil
 }
@@ -648,7 +669,7 @@ func schemaDataDeclaresExtends(data []byte) bool {
 	if prefix == nil {
 		return false
 	}
-	yamlBytes := extractYAML(prefix)
+	yamlBytes := lint.FrontMatterYAML(prefix)
 	var raw map[string]any
 	if err := yamlutil.UnmarshalSafe(yamlBytes, &raw); err != nil {
 		return false
@@ -705,10 +726,11 @@ func (r *Rule) isAnySchemaFile(f *lint.File) bool {
 // is skipped.
 func (r *Rule) checkSingleInlineSchema(f *lint.File, sch *schema.Schema) []lint.Diagnostic {
 	diags := make([]lint.Diagnostic, 0, 8)
-	docFMRaw, fmDiags := readDocFrontMatterRaw(f)
+	docFMRaw, fmDiags := cachedDocFrontMatterRaw(f)
 	diags = append(diags, fmDiags...)
 	fmIsCUE := placeholders.HasCUEFrontmatter(r.Placeholders)
-	diags = append(diags, schema.Validate(f, sch, docFMRaw, fmIsCUE, makeDiag)...)
+	diags = append(diags, schema.ValidateWithParseErr(f, sch, docFMRaw,
+		frontMatterParseErr(fmDiags), fmIsCUE, makeDiag)...)
 	diags = append(diags, r.applyScopeRules(f, sch, docFMRaw)...)
 	diags = append(diags, schema.ValidateCrossReferences(f, sch, makeDiag)...)
 	diags = append(diags, schema.ValidateAcronyms(f, sch, docFMRaw, makeDiag)...)
@@ -742,7 +764,7 @@ func (r *Rule) Fix(f *lint.File) []byte {
 		if loadErr == nil {
 			parsedSch, parseErr := cachedParseSchema(f, schData, schPath)
 			if parseErr == nil {
-				docFMRaw, _ := readDocFrontMatterRaw(f)
+				docFMRaw, _ := cachedDocFrontMatterRaw(f)
 				return fixBodySyncIn(f, parsedSch, docFMRaw)
 			}
 		}
@@ -921,19 +943,26 @@ func (r *Rule) checkSingleFileSchemaFromData(
 	}
 
 	docHeadings := extractHeadings(f)
-	docFMRaw, fmDiags := readDocFrontMatterRaw(f)
+	docFMRaw, fmDiags := cachedDocFrontMatterRaw(f)
 	diags = append(diags, fmDiags...)
+	// The cue-frontmatter placeholder token marks the front-matter
+	// values as CUE expressions rather than concrete data.
+	fmIsCUE := placeholders.HasCUEFrontmatter(r.Placeholders)
+
+	fmErr := frontMatterParseErr(fmDiags)
 
 	// Check filename pattern.
-	diags = append(diags, checkFilenamePattern(f, sch, r.Schema)...)
+	diags = append(diags,
+		checkFilenamePattern(f, sch, r.Schema, docFMRaw, fmErr, fmIsCUE)...)
 
 	// Check structure: required headings present and in order.
 	diags = append(diags, checkStructure(f, sch, docHeadings, r.Schema)...)
 
-	// Validate document front matter against schema-embedded CUE constraints,
-	// unless the cue-frontmatter placeholder token is configured (which marks
-	// the front-matter values as CUE expressions rather than concrete data).
-	if !placeholders.HasCUEFrontmatter(r.Placeholders) {
+	// Validate document front matter against schema-embedded CUE
+	// constraints, unless the values are CUE expressions themselves
+	// or failed to parse: the parse diagnostic above names the cause,
+	// and every field would otherwise read as "<missing>".
+	if !fmIsCUE && fmErr == nil {
 		fmSch := &schema.Schema{
 			Frontmatter:      sch.Config.Frontmatter,
 			FrontmatterLines: sch.Config.FrontmatterLines,
@@ -958,7 +987,7 @@ func (r *Rule) checkSingleFileSchemaFromData(
 // file the rule is currently linting are skipped (self-validation).
 func (r *Rule) checkComposedSources(f *lint.File, sources []SchemaSource) []lint.Diagnostic {
 	var diags []lint.Diagnostic
-	docFMRaw, fmDiags := readDocFrontMatterRaw(f)
+	docFMRaw, fmDiags := cachedDocFrontMatterRaw(f)
 	diags = append(diags, fmDiags...)
 
 	parsed := make([]*schema.Schema, 0, len(sources))
@@ -1010,7 +1039,8 @@ func (r *Rule) checkComposedSources(f *lint.File, sources []SchemaSource) []lint
 	}
 
 	fmIsCUE := placeholders.HasCUEFrontmatter(r.Placeholders)
-	diags = append(diags, schema.Validate(f, composed, docFMRaw, fmIsCUE, makeDiag)...)
+	diags = append(diags, schema.ValidateWithParseErr(f, composed, docFMRaw,
+		frontMatterParseErr(fmDiags), fmIsCUE, makeDiag)...)
 	diags = append(diags, r.applyScopeRules(f, composed, docFMRaw)...)
 	diags = append(diags, schema.ValidateCrossReferences(f, composed, makeDiag)...)
 	diags = append(diags, schema.ValidateAcronyms(f, composed, docFMRaw, makeDiag)...)
@@ -1179,12 +1209,12 @@ const sectionWildcard = "..."
 // to share its result across schemas with identical CUE source —
 // the inner validateCUESchemaSyntax routes through it when non-nil.
 // Tests pass nil to keep the parser standalone.
-func parseSchemaFrontMatter(prefix []byte, cache *lint.RunCache) (schemaConfig, error) {
+func parseSchemaFrontMatter(prefix []byte, cache *runcache.Cache) (schemaConfig, error) {
 	cfg := schemaConfig{}
 	if prefix == nil {
 		return cfg, nil
 	}
-	yamlBytes := extractYAML(prefix)
+	yamlBytes := lint.FrontMatterYAML(prefix)
 	derivedSchema, perKey, meta, err := deriveFrontMatterCUE(yamlBytes)
 	if err != nil {
 		return cfg, err
@@ -1271,6 +1301,9 @@ func deriveFrontMatterCUE(yamlBytes []byte) (string, map[string]string, map[stri
 	// CUE expression is built so the legacy body-sync path does not
 	// require documents to carry the literal `extends:` value.
 	delete(raw, "extends")
+	if err := schema.RejectProtoFrontmatterClosed(raw); err != nil {
+		return "", nil, nil, err
+	}
 	if len(raw) == 0 {
 		return "", nil, nil, nil
 	}
@@ -1375,7 +1408,11 @@ func cueFieldLabel(key string) string {
 
 // collectBodySyncPoints scans body content for {field} references and
 // adds them to the syncPoints map under their nearest preceding heading.
-// Iterates over content bytes directly to avoid the bytes.Split allocation.
+// Splits lines via bytes.IndexByte rather than a hand-rolled byte-by-byte
+// scan or bytes.Split, so a line-heavy schema body pays one SIMD-accelerated
+// forward search per line instead of one branch per byte — see
+// docs/development/high-performance-go.md#strings-and-bytes — without
+// paying bytes.Split's up-front allocation of every line's slice header.
 // fieldCache is forwarded to appendBodySyncFields; see buildFieldPattern's
 // doc comment.
 func collectBodySyncPoints(
@@ -1390,46 +1427,33 @@ func collectBodySyncPoints(
 	// body (e.g. a `bind:` value) must not become a body-sync point,
 	// since the row is schema syntax, not body-sync template text.
 	inPIBlock := false
-	var fenceChar byte
-	fenceLen := 0
+	var fence mdfence.Tracker
 	start := 0
-	for i := 0; i <= len(content); i++ {
-		if i < len(content) && content[i] != '\n' {
-			continue
+	for start <= len(content) {
+		end := len(content)
+		if idx := bytes.IndexByte(content[start:], '\n'); idx >= 0 {
+			end = start + idx
 		}
-		raw := content[start:i]
+		raw := content[start:end]
 		lineB := bytes.TrimSpace(raw)
-		start = i + 1
+		start = end + 1
 		if len(lineB) == 0 {
 			continue
 		}
-		switch {
-		case inPIBlock:
+		if inPIBlock {
 			// Mirror the block parser: a continuation line closes the
 			// PI only when its trimmed text is exactly `?>` — a `?>`
 			// substring inside a YAML value stays inside the block.
 			inPIBlock = !bytes.Equal(lineB, piClose)
 			continue
-		case fenceLen > 0:
-			// Inside a fenced code block the only state change is a
-			// valid close (CommonMark: the opener's character, a run
-			// at least as long, nothing else on the line). Fence
-			// lines — markers included — fall through as ordinary
-			// body text, as they did before the PI skip existed.
-			if fenceClose(raw, lineB, fenceChar, fenceLen) {
-				fenceChar, fenceLen = 0, 0
-			}
-		default:
-			if c, n := fenceOpenRun(raw, lineB); n > 0 {
-				// A fenced code block owns its lines before the PI
-				// parser runs, so a directive opener shown inside a
-				// fence is code, not a directive.
-				fenceChar, fenceLen = c, n
-				break
-			}
-			if !isPIOpenLine(raw) {
-				break
-			}
+		}
+		// A fenced code block owns its lines before the PI parser runs,
+		// so a directive opener shown inside a fence is code, not a
+		// directive. Fence lines — markers included — fall through as
+		// ordinary body text, as they did before the PI skip existed.
+		// fence.Step advances the fence state, so it must see every
+		// line outside a PI block, exactly once.
+		if !fence.Step(raw) && isPIOpenLine(raw) {
 			// A single-line `<?name ... ?>` opens and closes on the
 			// same line; only a multi-line opener leaves us inside the
 			// block for subsequent lines. The parser closes an opener
@@ -1488,46 +1512,6 @@ var (
 	piClose      = []byte("?>")
 	spaceSep     = []byte{' '}
 )
-
-// fenceOpenRun reports the marker character and run length when a
-// body line opens a fenced code block the way the block parser would:
-// at most three spaces of indentation and a run of at least three
-// backticks or tildes. n is 0 when the line opens no fence. (The same
-// open/close contract as include.rewriteSkippingCode.)
-func fenceOpenRun(raw, lineB []byte) (byte, int) {
-	if len(lineB) == 0 || (lineB[0] != '`' && lineB[0] != '~') {
-		return 0, 0
-	}
-	if astutil.CountLeadingSpaces(raw) > 3 {
-		return 0, 0
-	}
-	n := fenceRun(lineB, lineB[0])
-	if n < 3 {
-		return 0, 0
-	}
-	return lineB[0], n
-}
-
-// fenceClose reports whether a body line closes the open fence per
-// CommonMark: the opener's character, a run at least as long as the
-// opener, nothing but the run on the trimmed line, and at most three
-// spaces of indentation.
-func fenceClose(raw, lineB []byte, ch byte, openLen int) bool {
-	if astutil.CountLeadingSpaces(raw) > 3 {
-		return false
-	}
-	n := fenceRun(lineB, ch)
-	return n >= openLen && n == len(lineB)
-}
-
-// fenceRun returns the length of the run of ch at the start of line.
-func fenceRun(line []byte, ch byte) int {
-	n := 0
-	for n < len(line) && line[n] == ch {
-		n++
-	}
-	return n
-}
 
 // isPIOpenLine reports whether a raw body line opens a processing
 // instruction, mirroring the block parser in pkg/markdown: at most
@@ -1599,7 +1583,7 @@ func parseSchema(data []byte, schemaPath string, maxBytes int64) (*parsedSchema,
 // failed CompiledCUE entry the build cached is evicted when the
 // next Invalidate(schemaPath) fires.
 func parseSchemaWithCache(
-	data []byte, schemaPath string, maxBytes int64, cache *lint.RunCache,
+	data []byte, schemaPath string, maxBytes int64, cache *runcache.Cache,
 ) (*parsedSchema, []string, error) {
 	return parseSchemaWithRootFS(data, schemaPath, maxBytes, cache, nil)
 }
@@ -1611,7 +1595,7 @@ func parseSchemaWithCache(
 // the CLI passes a nil rootFS and reads from disk. cachedParseSchema
 // supplies f.RootFS.
 func parseSchemaWithRootFS(
-	data []byte, schemaPath string, maxBytes int64, cache *lint.RunCache, rootFS fs.FS,
+	data []byte, schemaPath string, maxBytes int64, cache *runcache.Cache, rootFS fs.FS,
 ) (*parsedSchema, []string, error) {
 	prefix, content := lint.StripFrontMatter(data)
 
@@ -2396,7 +2380,7 @@ func validateCUESchemaSyntax(schema string) error {
 // validateCUESchemaSyntaxWith is validateCUESchemaSyntax with the
 // CompileString site routed through cache when non-nil. A nil cache
 // compiles a fresh value (the test-direct path).
-func validateCUESchemaSyntaxWith(cache *lint.RunCache, schema string) error {
+func validateCUESchemaSyntaxWith(cache *runcache.Cache, schema string) error {
 	if strings.TrimSpace(schema) == "" {
 		return nil
 	}
@@ -2430,46 +2414,75 @@ func validateFrontMatterCUE(schema string, fm map[string]any) error {
 	return nil
 }
 
+// docFrontMatter is one readDocFrontMatterRaw result, boxed so
+// f.MemoFile can cache the (map, diagnostics) pair behind one key.
+type docFrontMatter struct {
+	raw   map[string]any
+	diags []lint.Diagnostic
+}
+
+// docFrontMatterMemoKey names the per-file memo entry holding the
+// decoded front matter.
+const docFrontMatterMemoKey = "MDS020.docFrontMatter"
+
+// cachedDocFrontMatterRaw is readDocFrontMatterRaw decoded at most
+// once per file: the kind path-pattern check and the schema check
+// both need the front matter, and without the memo a kind that has
+// both an interpolating path-pattern and a schema would pay two YAML
+// decodes per file. Every caller gets the same map and must treat it
+// as read-only; none of them writes to it.
+//
+// A file with no front matter returns before the memo, so it pays no
+// memo entry against the rule's allocation budget. The read is
+// checked: MemoFile keeps a nil value when a builder panicked, and
+// that case decodes directly rather than panicking a second time.
+func cachedDocFrontMatterRaw(f *lint.File) (map[string]any, []lint.Diagnostic) {
+	if len(f.FrontMatter) == 0 {
+		return nil, nil
+	}
+	v, ok := f.MemoFile(docFrontMatterMemoKey, buildDocFrontMatter).(*docFrontMatter)
+	if !ok {
+		return readDocFrontMatterRaw(f)
+	}
+	return v.raw, v.diags
+}
+
+// buildDocFrontMatter is cachedDocFrontMatterRaw's memo builder. It is
+// a package-level function so the memo call allocates no closure.
+func buildDocFrontMatter(f *lint.File) any {
+	raw, diags := readDocFrontMatterRaw(f)
+	return &docFrontMatter{raw: raw, diags: diags}
+}
+
 // readDocFrontMatterRaw reads YAML frontmatter from the document.
 func readDocFrontMatterRaw(f *lint.File) (map[string]any, []lint.Diagnostic) {
 	if len(f.FrontMatter) == 0 {
 		return nil, nil
 	}
 
-	yamlBytes := extractYAML(f.FrontMatter)
-	if yamlBytes == nil {
-		return nil, nil
-	}
-
-	if err := yamlutil.RejectYAMLAliases(yamlBytes); err != nil {
-		return nil, []lint.Diagnostic{makeDiag(f.Path, schema.NonBodyDiagLine(f),
-			fmt.Sprintf("front matter: %v", err))}
-	}
+	yamlBytes := lint.FrontMatterYAML(f.FrontMatter)
 	var raw map[string]any
-	if err := yaml.Unmarshal(yamlBytes, &raw); err != nil {
+	if err := yamlutil.UnmarshalSafe(yamlBytes, &raw); err != nil {
+		format := "front matter: invalid YAML: %v"
+		if errors.Is(err, yamlutil.ErrAliases) {
+			format = "front matter: %v"
+		}
 		return nil, []lint.Diagnostic{makeDiag(f.Path, schema.NonBodyDiagLine(f),
-			fmt.Sprintf("front matter: invalid YAML: %v", err))}
+			fmt.Sprintf(format, err))}
 	}
 	return raw, nil
 }
 
-// extractYAML extracts the YAML content between --- delimiters.
-// The closing fence is removed via TrimSuffix on the canonical
-// `---\n` (or bare `---` for blocks that omit the trailing
-// newline) rather than a strings.Index scan, so a YAML block
-// scalar value (e.g. `notes: |\n  ---\n`) that legitimately
-// contains the same sequence inside its body cannot truncate
-// the YAML early. A block that carries no recognisable fence at
-// all returns nil so the caller short-circuits on bad input.
-func extractYAML(fmBlock []byte) []byte {
-	body := bytes.TrimPrefix(fmBlock, []byte("---\n"))
-	switch {
-	case bytes.HasSuffix(body, []byte("---\n")):
-		return body[:len(body)-len("---\n")]
-	case bytes.HasSuffix(body, []byte("---")):
-		return body[:len(body)-len("---")]
+// frontMatterParseErr returns the front-matter parse failure that
+// readDocFrontMatterRaw reported as fmDiags, or nil when the block
+// parsed. The `filename:` and `path-pattern:` hints name it in place
+// of "frontmatter value missing", and the field check is skipped
+// because every field would read as absent.
+func frontMatterParseErr(fmDiags []lint.Diagnostic) error {
+	if len(fmDiags) == 0 {
+		return nil
 	}
-	return nil
+	return errors.New(fmDiags[0].Message)
 }
 
 // findRequireDirectiveLine returns the 1-based line number of the first
@@ -2518,54 +2531,140 @@ func (r *Rule) checkPathPatterns(f *lint.File) []lint.Diagnostic {
 	}
 	rel := filepath.ToSlash(workspaceRelPath(f))
 	var diags []lint.Diagnostic
+	// The document's front matter is read at most once per call, and
+	// only once some pattern actually references it. Nearly every
+	// path-pattern is a plain glob, and this runs for every file of
+	// every kind on the check hot path.
+	var docFM map[string]any
+	var fmParseErr error
+	fmRead := false
 	for _, pp := range r.PathPatterns {
-		// Match the full workspace-relative path with doublestar
-		// directly. Going through globpath.Match would also try the
-		// basename, which would let `path-pattern: README.md` pass
-		// for `docs/README.md` — defeating the documented root-
-		// anchored semantics.
-		//
-		// MatchUnvalidated (not Match) because pp.Pattern already
-		// passed doublestar.ValidatePattern once, at config-parse
-		// time (parsePathPatterns); Match's own internal validation
-		// step re-runs on every call whenever matching reaches the
-		// end of rel before the end of the pattern — the common case
-		// for a mismatching kind, which is most kinds for most files.
-		//
-		// Passing ValidatePattern does not guarantee Match and
-		// MatchUnvalidated agree, though: a brace alternative (e.g.
-		// "{[!mdb[],docs/**/*.md}") can contain a syntax error in a
-		// non-final alternative that Match's internal validation
-		// aborts on before trying later alternatives, while
-		// MatchUnvalidated tries them all — confirmed directly against
-		// the vendored doublestar source. That divergence requires
-		// brace syntax (a 1.3M+-case differential fuzz over
-		// brace-free, ValidatePattern-accepted patterns found zero
-		// disagreement), so a pattern using "{" falls back to the
-		// safe (slower, but provably correct) Match.
-		pat := filepath.ToSlash(pp.Pattern)
-		matched := false
-		if strings.IndexByte(pat, '{') < 0 {
-			matched = doublestar.MatchUnvalidated(pat, rel)
-		} else if ok, err := doublestar.Match(pat, rel); err == nil {
-			matched = ok
-		}
-		if matched {
+		// pp.match is the pattern with host separators turned into
+		// `/`, keeping the `\` that opens each reference, and
+		// pp.interp says whether it has one; newPathPattern derived
+		// both once, so a plain glob costs no scan here.
+		if !pp.interp {
+			if matchWorkspacePath(pp.match, rel) {
+				continue
+			}
+			diags = append(diags, pathPatternDiag(f, rel, pp,
+				schema.LiteralFmvarHint(pp.Pattern)))
 			continue
 		}
-		// path-pattern checks the workspace-relative path (which may
-		// include directories), so the field label is "path" rather
-		// than "filename". The latter is reserved for basename-only
-		// checks emitted by validateFilename / checkFilenamePattern.
-		d := schema.SchemaDiagnostic{
-			Field:     "path",
-			Actual:    strconv.Quote(rel),
-			Expected:  "path matching glob " + pp.Pattern,
-			SchemaRef: fmt.Sprintf("kinds[%s] / path-pattern", pp.Kind),
+		if placeholders.HasCUEFrontmatter(r.Placeholders) {
+			// The front-matter values are CUE constraints
+			// (`name: string`), not data: a reference has no value
+			// to substitute, so it matches any non-empty text in one
+			// segment and only the literal rest of the pattern is
+			// checked.
+			if matchWorkspacePath(schema.WildcardGlobRefs(pp.match), rel) {
+				continue
+			}
+			diags = append(diags, pathPatternDiag(f, rel, pp,
+				schema.LiteralFmvarHint(pp.Pattern)))
+			continue
 		}
-		diags = append(diags, d.Emit(makeDiag, f.Path, schema.NonBodyDiagLine(f)))
+		if !fmRead {
+			// An unparseable block leaves every `fmvar` reference
+			// unresolved. Keep the parse failure so the hint names
+			// it rather than claiming the field is missing: a kind
+			// that declares only `path-pattern:` has no schema path
+			// in Check that would report the parse error itself.
+			var fmDiags []lint.Diagnostic
+			docFM, fmDiags = cachedDocFrontMatterRaw(f)
+			fmParseErr = frontMatterParseErr(fmDiags)
+			fmRead = true
+		}
+		resolved, err := schema.ResolveGlobPattern(pp.match, docFM)
+		if err != nil {
+			// The parse failure is WHY the reference did not
+			// resolve, so it takes the "missing" report's place.
+			// GlobMismatchHint still appends the rest — a malformed
+			// opener elsewhere in the pattern — after "; ".
+			if fmParseErr != nil {
+				err = fmParseErr
+			}
+			hint := schema.GlobMismatchHint(err, []string{pp.Pattern})
+			diags = append(diags, pathPatternDiag(f, rel, pp, hint))
+			continue
+		}
+		// A resolved pattern is no longer the string ValidatePattern
+		// accepted at config-parse time, so use the validating
+		// matcher rather than MatchUnvalidated. This branch is off
+		// the hot path — only kinds that interpolate reach it.
+		ok, mErr := doublestar.Match(resolved, rel)
+		if mErr == nil && ok {
+			continue
+		}
+		hint := schema.GlobMismatchHint(nil, []string{pp.Pattern},
+			schema.GlobHintForm(pp.match, docFM))
+		if mErr != nil {
+			// The escaped value keeps the glob valid everywhere but
+			// inside a character class, where a reference is not
+			// supported: `[\#(fmvar(tag))]` with `tag: "!"` leaves
+			// `[!]`. Name the syntax error, as the `filename:`
+			// surface does, instead of a plain mismatch.
+			hint += "; not a valid glob: " + mErr.Error()
+		}
+		diags = append(diags, pathPatternDiag(f, rel, pp, hint))
 	}
 	return diags
+}
+
+// matchWorkspacePath reports whether the workspace-relative path rel
+// satisfies the plain (non-interpolated) glob pat.
+//
+// Match the full workspace-relative path with doublestar directly.
+// Going through globpath.Match would also try the basename, which
+// would let `path-pattern: README.md` pass for `docs/README.md` —
+// defeating the documented root-anchored semantics.
+//
+// MatchUnvalidated (not Match) because pat already passed
+// doublestar.ValidatePattern once, at config-parse time
+// (parsePathPatterns); Match's own internal validation step re-runs
+// on every call whenever matching reaches the end of rel before the
+// end of the pattern — the common case for a mismatching kind, which
+// is most kinds for most files.
+//
+// Passing ValidatePattern does not guarantee Match and
+// MatchUnvalidated agree, though: a brace alternative (e.g.
+// "{[!mdb[],docs/**/*.md}") can contain a syntax error in a
+// non-final alternative that Match's internal validation aborts on
+// before trying later alternatives, while MatchUnvalidated tries them
+// all — confirmed directly against the vendored doublestar source.
+// That divergence requires brace syntax (a 1.3M+-case differential
+// fuzz over brace-free, ValidatePattern-accepted patterns found zero
+// disagreement), so a pattern using "{" falls back to the safe
+// (slower, but provably correct) Match.
+func matchWorkspacePath(pat, rel string) bool {
+	if strings.IndexByte(pat, '{') < 0 {
+		return doublestar.MatchUnvalidated(pat, rel)
+	}
+	ok, err := doublestar.Match(pat, rel)
+	return err == nil && ok
+}
+
+// pathPatternDiag builds the MDS020 diagnostic for a file whose
+// workspace-relative path does not satisfy its kind's
+// `path-pattern:`. hint, when non-empty, carries the extra line an
+// interpolated pattern needs — the pattern with front matter applied,
+// or why a `\#(fmvar(...))` reference could not be resolved.
+//
+// path-pattern checks the workspace-relative path (which may include
+// directories), so the field label is "path" rather than "filename".
+// The latter is reserved for basename-only checks emitted by
+// validateFilename / checkFilenamePattern.
+func pathPatternDiag(
+	f *lint.File, rel string, pp PathPattern, hint string,
+) lint.Diagnostic {
+	d := schema.SchemaDiagnostic{
+		Field:     "path",
+		Actual:    strconv.Quote(rel),
+		Expected:  "path matching glob " + pp.Pattern,
+		Hint:      hint,
+		SchemaRef: fmt.Sprintf("kinds[%s] / path-pattern", pp.Kind),
+	}
+	return d.Emit(makeDiag, f.Path, schema.NonBodyDiagLine(f))
 }
 
 // workspaceRelPath returns the file path relative to the workspace
@@ -2595,46 +2694,25 @@ func workspaceRelPath(f *lint.File) string {
 // schema's filename glob pattern (if configured).
 func checkFilenamePattern(
 	f *lint.File, sch *parsedSchema, schemaSource string,
+	docFM map[string]any, fmErr error, fmIsCUE bool,
 ) []lint.Diagnostic {
-	patterns := sch.Config.FilenamePatterns
-	if len(patterns) == 0 {
+	// schema.FilenameDiagnostic owns the wording, the
+	// `\#(fmvar(name))` resolution against the document's front
+	// matter (a wildcard when fmIsCUE marks the values as CUE
+	// constraints), and the OR-list semantics, so the legacy proto.md
+	// path and the inline/composed path (schema.validateFilename)
+	// cannot drift apart.
+	d := schema.FilenameDiagnostic(
+		sch.Config.FilenamePatterns, filepath.Base(f.Path), docFM,
+		fmErr, fmIsCUE, buildSchemaRefForLegacy(schemaSource))
+	if d == nil {
 		return nil
 	}
 	// Filename diagnostics describe the document as a whole;
 	// use the non-body anchor so filterGeneratedDiags can't
 	// drop them when body line 1 sits inside a generated
 	// section.
-	anchor := schema.NonBodyDiagLine(f)
-	base := filepath.Base(f.Path)
-	matched, badPattern, err := schema.MatchFilename(patterns, base)
-	if err != nil {
-		// Malformed glob in the schema. Surface it via the same
-		// SchemaDiagnostic shape so the message carries the
-		// schema reference and the user can jump to the
-		// offending pattern.
-		d := schema.SchemaDiagnostic{
-			Field:     "filename pattern",
-			Actual:    strconv.Quote(badPattern),
-			Expected:  "valid glob",
-			Hint:      err.Error(),
-			SchemaRef: buildSchemaRefForLegacy(schemaSource),
-		}
-		return []lint.Diagnostic{d.Emit(makeDiag, f.Path, anchor)}
-	}
-	if !matched {
-		// `glob` keeps the wording aligned with schema.validateFilename
-		// and the path-pattern diagnostic; see the rationale there.
-		// With several globs configured the "expected" clause lists
-		// them all so the OR nature is visible.
-		d := schema.SchemaDiagnostic{
-			Field:     "filename",
-			Actual:    strconv.Quote(base),
-			Expected:  schema.FilenameExpected(patterns),
-			SchemaRef: buildSchemaRefForLegacy(schemaSource),
-		}
-		return []lint.Diagnostic{d.Emit(makeDiag, f.Path, anchor)}
-	}
-	return nil
+	return []lint.Diagnostic{d.Emit(makeDiag, f.Path, schema.NonBodyDiagLine(f))}
 }
 
 // readSchemaFile reads the schema file using the file's RootFS when available,

@@ -1,7 +1,7 @@
 package schema
 
 import (
-	"bytes"
+	"errors"
 	"fmt"
 	"io/fs"
 	"path/filepath"
@@ -57,7 +57,14 @@ func ParseFile(r *FileReader, path string) (*Schema, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot read schema %q: %w", path, err)
 	}
-	return parseFileBytes(r, path, data, map[string]bool{filepath.Clean(path): true}, []string{filepath.Clean(path)})
+	clean := filepath.Clean(path)
+	sch, err := parseFileBytes(r, path, data,
+		map[string]bool{clean: true}, []string{clean})
+	if err != nil {
+		return nil, err
+	}
+	sch.fromProto = true
+	return sch, nil
 }
 
 const maxIncludeDepth = 10
@@ -206,7 +213,7 @@ func parseFileFrontmatter(prefix []byte, sch *Schema) (string, error) {
 	if prefix == nil {
 		return "", nil
 	}
-	body := stripDelimiters(prefix)
+	body := lint.FrontMatterYAML(prefix)
 	if len(body) == 0 {
 		return "", nil
 	}
@@ -219,6 +226,9 @@ func parseFileFrontmatter(prefix []byte, sch *Schema) (string, error) {
 	}
 	extendsPath, err := extractExtendsKey(raw)
 	if err != nil {
+		return "", err
+	}
+	if err := RejectProtoFrontmatterClosed(raw); err != nil {
 		return "", err
 	}
 	if len(raw) > 0 {
@@ -257,6 +267,25 @@ func parseFileFrontmatter(prefix []byte, sch *Schema) (string, error) {
 	return extendsPath, nil
 }
 
+// errProtoFrontmatterClosed is RejectProtoFrontmatterClosed's report.
+var errProtoFrontmatterClosed = errors.New(
+	"`frontmatter-closed:` is not supported in a proto.md schema; " +
+		"set it on an inline kind schema or a named schema under " +
+		"`.mdsmith/schemas/`")
+
+// RejectProtoFrontmatterClosed reports a `frontmatter-closed:` key in
+// a proto.md schema's front matter. Every front-matter key of a
+// proto.md is a document field, so the key would otherwise become a
+// constraint on a field named `frontmatter-closed` and leave the
+// front matter closed with no word to the author. Both proto.md
+// parsers call it: ParseFile, and MDS020's legacy single-file path.
+func RejectProtoFrontmatterClosed(raw map[string]any) error {
+	if _, ok := raw["frontmatter-closed"]; ok {
+		return errProtoFrontmatterClosed
+	}
+	return nil
+}
+
 // extractExtendsKey pulls the reserved `extends:` value out of the
 // raw frontmatter map and returns it as a non-empty string. The key
 // is removed from raw so the caller's loop emits no Frontmatter
@@ -282,21 +311,6 @@ func extractExtendsKey(raw map[string]any) (string, error) {
 			"schema frontmatter `extends:` must be a non-empty path; got %q", s)
 	}
 	return trimmed, nil
-}
-
-// stripDelimiters returns the YAML body between a front-matter
-// block's "---\n" delimiters. The caller (parseFileFrontmatter)
-// receives prefix bytes produced by lint.StripFrontMatter, which
-// guarantees the block is bracketed by "---\n" on both ends.
-//
-// The closing fence is removed via TrimSuffix rather than a
-// strings.Index scan: searching for the first "---\n" anywhere
-// in the body would truncate the YAML early if a block-scalar
-// value (e.g. `notes: |`) legitimately contained the same
-// sequence on one of its indented lines.
-func stripDelimiters(fm []byte) []byte {
-	s := bytes.TrimPrefix(fm, []byte("---\n"))
-	return bytes.TrimSuffix(s, []byte("---\n"))
 }
 
 // extractRequireFilename walks the schema AST for a <?require?> PI

@@ -75,3 +75,56 @@ func TestWordFrequency_SharedTokenizer(t *testing.T) {
 	assert.Equal(t, 3, freq["process"])
 	assert.Equal(t, 2, freq["result"])
 }
+
+func TestWordFrequency_LastWordAtMinLength(t *testing.T) {
+	// A word whose rune count exactly equals minLength at end-of-string must
+	// be flushed by the sentinel iteration (i == len(text)). Verify it is
+	// emitted and not dropped by the rune-counter guard.
+	freq := mdtext.WordFrequency("hello", 5)
+	assert.Equal(t, map[string]int{"hello": 1}, freq)
+}
+
+func TestWordFrequency_LastWordBelowMinLength(t *testing.T) {
+	// A word shorter than minLength at end-of-string must not be emitted.
+	freq := mdtext.WordFrequency("hi", 5)
+	assert.Empty(t, freq)
+}
+
+func TestWordFrequencyInto(t *testing.T) {
+	freq := make(map[string]int)
+
+	// First scope unit: accumulates across two calls.
+	mdtext.WordFrequencyInto(freq, "Alpha beta alpha", 4)
+	mdtext.WordFrequencyInto(freq, "ALPHA gamma bee", 4)
+	assert.Equal(t, map[string]int{"alpha": 3, "beta": 1, "gamma": 1}, freq)
+
+	// The caller clears the map between units; the map is reused.
+	clear(freq)
+	mdtext.WordFrequencyInto(freq, "delta delta", 4)
+	assert.Equal(t, map[string]int{"delta": 2}, freq)
+
+	// Third cycle with minLength 0 keeps short words.
+	clear(freq)
+	mdtext.WordFrequencyInto(freq, "a b a", 0)
+	assert.Equal(t, map[string]int{"a": 2, "b": 1}, freq)
+
+	// minLength counts runes, not bytes: "über" is 4 runes (5
+	// bytes) and is excluded at minLength 5; non-ASCII case-folds.
+	clear(freq)
+	mdtext.WordFrequencyInto(freq, "über ÜBER Grüße grüße", 5)
+	assert.Equal(t, map[string]int{"grüße": 2}, freq)
+}
+
+func TestWordFrequencyInto_ReuseDoesNotAllocate(t *testing.T) {
+	// The function exists to accumulate into a caller-owned map that
+	// is cleared and reused across scope units without allocating.
+	// Lowercase input keeps strings.ToLower allocation-free.
+	const text = "alpha beta alpha gamma"
+	freq := make(map[string]int)
+	mdtext.WordFrequencyInto(freq, text, 4)
+	allocs := testing.AllocsPerRun(100, func() {
+		clear(freq)
+		mdtext.WordFrequencyInto(freq, text, 4)
+	})
+	assert.Zero(t, allocs)
+}

@@ -36,6 +36,10 @@ question. The current production set:
 - `internal/piparser` — re-export the goldmark processing-instruction
   (`<?…?>`) block node and parser from `pkg/markdown` for type switches.
   Split from `internal/lint`.
+- `internal/runcache` — memoize cross-file reads (front matter, schemas,
+  corpus walks) for one whole run. Split from `internal/lint`.
+- `internal/memo` — the build-once, alloc-free-when-warm cache slot that
+  `lint.File.Memo` and `internal/runcache` share. A stdlib-only leaf.
 - `internal/fix` — produce edits that make a file stop violating rules.
 - `internal/linkgraph` — canonical Markdown link / directive / reference
   extractor; MDS027, `mdsmith list backlinks`, and `internal/index` consult
@@ -44,12 +48,18 @@ question. The current production set:
 - `internal/index` — the workspace symbol / edge graph (headings, link-ref
   defs, directives, front-matter keys, reverse edges); queried by the LSP,
   schema, and the rename / deps surfaces.
+- `internal/backlinks` — the `mdsmith list backlinks` matcher: which
+  workspace files link to a target path or anchor.
+- `internal/refactor` — plan a move / rename as neutral per-file edits
+  for the CLI, LSP, and `pkg/mdsmith`. `ApplyEdits` splices a file's edits
+  in memory for the CLI; only the non-wasm `FileOp.Execute` touches disk.
 - `internal/lsp` — speak the Language Server Protocol; consumes the engine.
 - `pkg/markdown` — the one goldmark parse/produce surface (CommonMark+PI);
   `pkg/markdown/flavor` adds extensions. Public; see
   [Public Markdown Library](../markdown-library.md).
 - `internal/mdtext` — walk an already-parsed AST (slugging, TOC,
   plain-text). `pkg/markdown` produces the node it walks.
+- `internal/mdfence`, `internal/mdhtml` — goldmark-exact fence/HTML lines.
 - `internal/punkt` — sentence segmenter (vendored Punkt); only
   `internal/mdtext` imports it.
 - `internal/rule` — interfaces for rules and fixes (the ports package).
@@ -62,10 +72,9 @@ question. The current production set:
   `internal/rules/MDS###-<rule-name>/` (e.g.
   `internal/rules/MDS001-line-length/`).
 
-The names answer the question the package
-exists to answer. A package named `util`
-fails that test — it answers "a grab bag",
-so unrelated code accumulates.
+The names answer the question the package exists to answer. A
+package named `util` fails that test — it answers "a grab bag", so
+unrelated code accumulates.
 
 ## Open/closed via plugin packages (OCP)
 
@@ -485,24 +494,15 @@ checklist can pattern-match.
 
 ## Refactor moves we have used
 
-- Push a leaky abstraction down. Several
-  types defined in `internal/engine` have
-  moved to `internal/rule` once we
-  noticed only rules consumed them.
-- Lift a shared dependency up to an
-  interface. The `Configurable` and
-  `ListMerger` interfaces in
-  `internal/rule` started as duplicated
-  helper code and were lifted once two
-  rules needed the same shape.
-- Split a package by question. If the
-  package doc comment requires "and" to
-  describe ("loads config and applies
-  overrides and validates schemas"), the
-  package wants to be two.
-- Replace a `switch` on rule ID with
-  method dispatch. A function in
-  `internal/engine` that switches on
-  rule name belongs as a method on
-  `rule.Rule` or as a new capability
-  interface in `internal/rule`.
+- Push a leaky abstraction down. Several types defined in
+  `internal/engine` have moved to `internal/rule` once we noticed only
+  rules consumed them.
+- Lift a shared dependency up to an interface. The `Configurable` and
+  `ListMerger` interfaces in `internal/rule` started as duplicated
+  helper code and were lifted once two rules needed the same shape.
+- Split a package by question. If the package doc comment requires
+  "and" to describe ("loads config and applies overrides and
+  validates schemas"), the package wants to be two.
+- Replace a `switch` on rule ID with method dispatch. A function in
+  `internal/engine` that switches on rule name belongs as a method on
+  `rule.Rule` or as a new capability interface in `internal/rule`.

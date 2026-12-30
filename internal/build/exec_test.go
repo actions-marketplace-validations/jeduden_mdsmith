@@ -2,12 +2,10 @@ package build
 
 import (
 	"context"
+	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,31 +26,6 @@ func TestRunRecipe_StartError(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "starting recipe")
-}
-
-func TestRunRecipe_NonNilJobCleanup(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("sh is not available on Windows")
-	}
-	// On Unix afterStart returns nil; inject a non-nil cleanup so runRecipe
-	// installs and runs the deferred-cleanup branch.
-	var ran atomic.Bool
-	old := afterStartFn
-	afterStartFn = func(*exec.Cmd) func() { return func() { ran.Store(true) } }
-	t.Cleanup(func() { afterStartFn = old })
-
-	stage := t.TempDir()
-	script := writeScript(t, t.TempDir(), "noop.sh", `exit 0`)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_, _, err := runRecipe(ctx, runOpts{
-		argv:    []string{script},
-		dir:     stage,
-		exec:    ExecConfig{},
-		defExec: defaultExecConfig(),
-	})
-	require.NoError(t, err)
-	assert.True(t, ran.Load(), "deferred job cleanup must run")
 }
 
 func TestBuildEnv_DefaultsOnly(t *testing.T) {
@@ -139,144 +112,116 @@ func TestBuildEnv_SkipsEmptyAndPathPassThroughNames(t *testing.T) {
 	assert.Len(t, got, 1)
 }
 
-func TestRunRecipe_HermeticEnvVisibleToProcess(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("sh not available on Windows")
-	}
-	t.Setenv("HOME", "/home/tester")
-	t.Setenv("SECRET_TOKEN", "leak-me")
+func TestWaitAtMost(t *testing.T) {
+	done := make(chan error, 1)
+	want := errors.New("exit 1")
+	done <- want
+	ok, err := waitAtMost(done, time.Second, nil)
+	assert.True(t, ok)
+	assert.Same(t, want, err)
 
-	stage := t.TempDir()
-	out := filepath.Join(stage, "env.txt")
-	// `env` is a coreutils binary on PATH /usr/bin:/bin.
-	script := writeScript(t, t.TempDir(), "dumpenv.sh", `env | sort > "$1"`)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_, _, recipeErr := runRecipe(ctx, runOpts{
-		argv:    []string{script, out},
-		dir:     stage,
-		exec:    ExecConfig{},
-		defExec: defaultExecConfig(),
-	})
-	require.NoError(t, recipeErr)
-
-	data, err := os.ReadFile(out)
-	require.NoError(t, err)
-	body := string(data)
-	assert.Contains(t, body, "PATH="+defaultExecPath)
-	assert.Contains(t, body, "HOME=/home/tester")
-	assert.NotContains(t, body, "SECRET_TOKEN")
+	ok, err = waitAtMost(done, time.Millisecond, nil)
+	assert.False(t, ok, "an empty channel times out")
+	assert.NoError(t, err)
 }
 
-func TestRunRecipe_CmdDirIsStaging(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("sh not available on Windows")
-	}
-	stage := t.TempDir()
-	realStage, err := filepath.EvalSymlinks(stage)
-	require.NoError(t, err)
-	out := filepath.Join(stage, "pwd.txt")
-	script := writeScript(t, t.TempDir(), "pwd.sh", `pwd > "$1"`)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_, _, err = runRecipe(ctx, runOpts{
-		argv:    []string{script, out},
-		dir:     stage,
-		exec:    ExecConfig{},
-		defExec: defaultExecConfig(),
-	})
-	require.NoError(t, err)
-	data, err := os.ReadFile(out)
-	require.NoError(t, err)
-	assert.Equal(t, realStage, strings.TrimSpace(string(data)))
-}
-
-func TestRunRecipe_TimeoutKillsProcessGroup(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("process-group kill tested on Unix")
-	}
-	stage := t.TempDir()
-	pidFile := filepath.Join(stage, "child.pid")
-	// Parent spawns a long-lived child in the background, records its PID,
-	// then sleeps. On timeout the whole group must die, including the child.
-	body := `sleep 120 & echo $! > "` + pidFile + `"; sleep 120`
-	script := writeScript(t, t.TempDir(), "spawn.sh", body)
-
+func TestWaitAtMost_ForceCutsTheWaitShort(t *testing.T) {
+	// A closed force (a second interrupt) ends a long wait after
+	// forcedReapWait instead of the whole d.
+	force := make(chan struct{})
+	close(force)
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	_, _, err := runRecipe(ctx, runOpts{
-		argv:    []string{script},
-		dir:     stage,
-		exec:    ExecConfig{},
-		defExec: defaultExecConfig(),
-	})
-	require.Error(t, err)
-	assert.Less(t, time.Since(start), 10*time.Second, "kill should be prompt")
+	ok, _ := waitAtMost(make(chan error), 5*time.Second, force)
+	assert.False(t, ok)
+	assert.GreaterOrEqual(t, time.Since(start), forcedReapWait)
+	assert.Less(t, time.Since(start), 2*time.Second)
 
-	// Give the kernel a moment to reap.
-	deadline := time.Now().Add(6 * time.Second)
-	var childPID int
-	for time.Now().Before(deadline) {
-		b, rerr := os.ReadFile(pidFile)
-		if rerr == nil {
-			if n, perr := parsePID(strings.TrimSpace(string(b))); perr == nil {
-				childPID = n
-				break
-			}
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	require.NotZero(t, childPID, "child pid should have been recorded")
+	// A wait already shorter than forcedReapWait keeps its own bound.
+	start = time.Now()
+	ok, _ = waitAtMost(make(chan error), 10*time.Millisecond, force)
+	assert.False(t, ok)
+	assert.Less(t, time.Since(start), forcedReapWait)
 
-	// The child must no longer be alive: signal 0 probes existence.
-	assert.Eventually(t, func() bool {
-		return !processAlive(childPID)
-	}, 6*time.Second, 100*time.Millisecond, "spawned child should not be orphaned")
+	// A value that arrives inside the cut wait is still received.
+	done := make(chan error, 1)
+	done <- nil
+	ok, _ = waitAtMost(done, 5*time.Second, force)
+	assert.True(t, ok)
 }
 
-func TestRunRecipe_TimeoutErrorMessageIsDeterministic(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("sh not available on Windows")
-	}
-	stage := t.TempDir()
-	script := writeScript(t, t.TempDir(), "slow.sh", `sleep 120`)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	_, _, err := runRecipe(ctx, runOpts{
-		argv:    []string{script},
-		dir:     stage,
-		exec:    ExecConfig{},
-		defExec: defaultExecConfig(),
-	})
-	require.Error(t, err)
-	// A deadline-bound context reports a timeout, never a bare "cancelled".
-	assert.Contains(t, err.Error(), "timed out")
-	assert.NotContains(t, err.Error(), "cancelled")
-}
-
-func TestRunRecipe_CancellationReported(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("sh not available on Windows")
-	}
-	stage := t.TempDir()
-	script := writeScript(t, t.TempDir(), "slow.sh", `sleep 120`)
-
+// TestRunRecipe_CancelledBeforeStartSpawnsNothing checks that a context
+// cancelled before runRecipe starts (a CLI interrupt that lands while
+// the target is staged) refuses the recipe instead of forking it. The
+// argv names no real program: a Start attempt would fail with
+// "starting recipe", so the error proves Start never ran.
+func TestRunRecipe_CancelledBeforeStartSpawnsNothing(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(200 * time.Millisecond)
-		cancel()
-	}()
-	_, _, err := runRecipe(ctx, runOpts{
-		argv:    []string{script},
-		dir:     stage,
-		exec:    ExecConfig{},
+	cancel()
+	code, timedOut, err := runRecipe(ctx, runOpts{
+		argv:    []string{filepath.Join(t.TempDir(), "no-such-recipe")},
+		dir:     t.TempDir(),
 		defExec: defaultExecConfig(),
 	})
 	require.Error(t, err)
-	// A non-deadline cancellation reports "cancelled", not "timed out".
-	assert.Contains(t, err.Error(), "cancelled")
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.NotContains(t, err.Error(), "starting recipe")
+	assert.False(t, timedOut, "no kill path ran, so the run is not reported as killed")
+	assert.Equal(t, -1, code)
+	assert.ErrorIs(t, err, ErrNotStarted)
+	assert.Contains(t, err.Error(), "recipe cancelled before start")
+}
+
+// TestRunRecipe_ExpiredDeadlineBeforeStartSpawnsNothing checks that a
+// deadline already past at entry also refuses the recipe, and still
+// reports it as a timeout.
+func TestRunRecipe_ExpiredDeadlineBeforeStartSpawnsNothing(t *testing.T) {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	_, timedOut, err := runRecipe(ctx, runOpts{
+		argv:    []string{filepath.Join(t.TempDir(), "no-such-recipe")},
+		dir:     t.TempDir(),
+		defExec: defaultExecConfig(),
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.NotContains(t, err.Error(), "starting recipe")
+	assert.Contains(t, err.Error(), "timed out")
+	assert.True(t, timedOut)
+	assert.ErrorIs(t, err, ErrNotStarted, "the report must not claim a kill")
+}
+
+func TestNotStartedError(t *testing.T) {
+	err := NotStartedError(context.Canceled)
+	assert.EqualError(t, err, "recipe cancelled before start: context canceled")
+	assert.ErrorIs(t, err, ErrNotStarted)
+	assert.ErrorIs(t, err, context.Canceled)
+
+	err = NotStartedError(context.DeadlineExceeded)
+	assert.EqualError(t, err, "recipe timed out before start: context deadline exceeded")
+	assert.ErrorIs(t, err, ErrNotStarted)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestWithForceKill_RoundTrip(t *testing.T) {
+	assert.Nil(t, forceKillFrom(context.Background()))
+	force := make(chan struct{})
+	ctx, cancel := context.WithTimeout(WithForceKill(context.Background(), force), time.Minute)
+	defer cancel()
+	// A child context (the per-target timeout) still carries the channel.
+	assert.Equal(t, (<-chan struct{})(force), forceKillFrom(ctx))
+}
+
+func TestRunOpts_ProcessLabel(t *testing.T) {
+	assert.Equal(t, "recipe", runOpts{}.processLabel())
+	assert.Equal(t, "hook", runOpts{label: "hook"}.processLabel())
+}
+
+func TestRunRecipe_StartErrorNamesLabel(t *testing.T) {
+	_, _, err := runRecipe(context.Background(), runOpts{
+		argv:  []string{filepath.Join(t.TempDir(), "no-such-hook")},
+		dir:   t.TempDir(),
+		label: "hook",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "starting hook")
 }

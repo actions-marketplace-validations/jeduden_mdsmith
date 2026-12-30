@@ -100,6 +100,11 @@ func buildSectionHeadings(f *lint.File) any {
 		if !ok {
 			return ast.WalkContinue, nil
 		}
+		if out == nil {
+			// Lazy, so a file with no headings stays alloc-free;
+			// 8 avoids the 1,2,4 regrows for small docs.
+			out = make([]SectionHeading, 0, 8)
+		}
 		out = append(out, SectionHeading{
 			Level: h.Level,
 			Line:  HeadingLine(h, f),
@@ -107,63 +112,6 @@ func buildSectionHeadings(f *lint.File) any {
 		return ast.WalkSkipChildren, nil
 	})
 	sortSectionHeadings(out)
-	return out
-}
-
-// HeadingNodesMemoKey is CollectHeadingNodes's MemoFile key. Exported
-// (rather than inlined at each use) so the shared-walk regression test
-// in sharedheadingwalk_bench_test.go — which lives in the external
-// astutil_test package because it exercises concrete rule packages
-// (headingincrement, noduplicateheadings) that import astutil — can
-// pre-seed the same cache entry without duplicating the string.
-const HeadingNodesMemoKey = "astutil.headingNodes"
-
-// CollectHeadingNodes returns every *ast.Heading node in the document,
-// in source order. Unlike CollectSectionHeadings (which only exposes
-// Level and Line), this keeps the node itself so a caller can extract
-// heading text via HeadingText.
-//
-// Memoized per File via lint.File.MemoFile: MDS003 (heading-increment)
-// and MDS005 (no-duplicate-headings) both previously ran their own
-// full ast.Walk to collect the same headings; sharing one walk here
-// means the second rule to run pays a cache hit instead of re-walking
-// the tree (docs/development/high-performance-go.md, "memoize
-// per-input computations").
-func CollectHeadingNodes(f *lint.File) []*ast.Heading {
-	return f.MemoFile(HeadingNodesMemoKey, buildHeadingNodes).([]*ast.Heading)
-}
-
-// buildHeadingNodes is the MemoFile-style builder for the heading-nodes
-// memo. Defined at package scope so the value passed to MemoFile is a
-// plain function pointer, matching buildSectionHeadings.
-func buildHeadingNodes(f *lint.File) any {
-	// Sized on the first heading rather than up front, so a document
-	// with none keeps returning nil at zero allocations — the project's
-	// "Return nil, not []T{}" convention, and the shape a pre-sized
-	// slice would otherwise break.
-	//
-	// The root's child count is a capacity hint, not a bound: the walk
-	// descends into blockquotes and list items, so nested headings can
-	// still push past it and regrow. It is simply the cheapest estimate
-	// that scales with document length, and it removes the ~log2(n)
-	// regrowth steps this once-per-file memo would otherwise pay on
-	// every file. See
-	// docs/development/high-performance-go.md#allocations.
-	var out []*ast.Heading
-	_ = ast.Walk(f.AST, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
-		if !entering {
-			return ast.WalkContinue, nil
-		}
-		h, ok := n.(*ast.Heading)
-		if !ok {
-			return ast.WalkContinue, nil
-		}
-		if out == nil {
-			out = make([]*ast.Heading, 0, f.AST.ChildCount())
-		}
-		out = append(out, h)
-		return ast.WalkSkipChildren, nil
-	})
 	return out
 }
 
@@ -220,9 +168,8 @@ func CollectSectionParagraphs(f *lint.File) []SectionParagraph {
 // capturing `f`), avoiding the per-call closure allocation a
 // `func() any { … }` literal would force.
 func buildSectionParagraphs(f *lint.File) any {
-	// Same shape as buildHeadingNodes: sized on the first paragraph so
-	// a document with none stays nil at zero allocations, with the
-	// root's child count as the capacity hint.
+	// Sized on the first paragraph so a document with none stays nil at
+	// zero allocations, with the root's child count as the capacity hint.
 	var out []SectionParagraph
 	_ = ast.Walk(f.AST, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
 		if !entering {
@@ -374,9 +321,7 @@ func SectionBodies(headings []SectionHeading, paragraphs []SectionParagraph, sou
 	for i := range headings {
 		start := headings[i].Line
 		end := SectionEnd(headings, i, totalLines)
-		for lo < len(paragraphs) && paragraphs[lo].Line < start {
-			lo++
-		}
+		lo = AdvancePastLine(paragraphs, lo, start)
 		parts = parts[:0]
 		for j := lo; j < len(paragraphs) && paragraphs[j].Line < end; j++ {
 			parts = append(parts, paragraphs[j].ExtractText(source))
@@ -384,6 +329,35 @@ func SectionBodies(headings []SectionHeading, paragraphs []SectionParagraph, sou
 		bodies[i] = strings.Join(parts, " ")
 	}
 	return bodies
+}
+
+// AdvancePastLine returns the first index at or after lo whose entry's
+// Line is not less than start. paragraphs must be in ascending Line
+// order.
+//
+// Safe to thread lo across a sequence of calls with non-decreasing
+// start values over the same paragraphs slice (as a per-heading loop
+// over ascending headings does): a paragraph this call skips has a
+// Line below start, hence below every later, higher-or-equal start
+// too, so it can never be needed by a later call in such a sequence.
+//
+// This only advances past the skipped prefix — it does not also
+// advance past the paragraphs a caller goes on to collect from the
+// returned index onward, unlike SectionBody's binary search (which
+// looks up both ends of its range independently and has no cursor to
+// share). A hierarchical section model (see SectionEnd) lets a later,
+// deeper heading's window overlap an earlier, shallower one's, so
+// those paragraphs may need to be collected again by a later call, as
+// SectionBodies (which shares this helper) relies on; a caller whose
+// windows form a true non-overlapping partition (not SectionEnd's)
+// may still choose to advance its own cursor past its collected
+// range, since AdvancePastLine only handles the shared skip half of
+// that trade-off.
+func AdvancePastLine(paragraphs []SectionParagraph, lo, start int) int {
+	for lo < len(paragraphs) && paragraphs[lo].Line < start {
+		lo++
+	}
+	return lo
 }
 
 // HeadingLine returns the 1-based source line of a heading node.

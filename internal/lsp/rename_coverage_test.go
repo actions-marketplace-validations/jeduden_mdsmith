@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jeduden/mdsmith/internal/rename"
+	"github.com/jeduden/mdsmith/internal/refactor"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -156,34 +156,6 @@ func TestRenameLinkRefNewlineRejected(t *testing.T) {
 	assert.Equal(t, codeInvalidParams, errResp.Code)
 }
 
-// TestAtxHeadingTextByteRangeMore covers tab-prefixed spacing,
-// trailing-hash forms with spaces, and a heading with only `#`
-// and a tab so the tab branches participate in coverage.
-func TestAtxHeadingTextByteRangeMore(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		row                string
-		ok                 bool
-		startWant, endWant int
-	}{
-		{"##\tWith tab", true, 3, 11},
-		{"##  spaced", true, 4, 10},
-		{"##  spaced  ", true, 4, 10},
-		{"## foo ###", true, 3, 6},
-		{"## foo###", true, 3, 9},
-		{"##", true, 2, 2},
-	}
-	for _, tc := range cases {
-		start, end, ok := atxHeadingTextByteRange([]byte(tc.row))
-		assert.Equal(t, tc.ok, ok, "row=%q", tc.row)
-		if !ok {
-			continue
-		}
-		assert.Equal(t, tc.startWant, start, "start row=%q", tc.row)
-		assert.Equal(t, tc.endWant, end, "end row=%q", tc.row)
-	}
-}
-
 // TestRefDefBracketBytesEdgeCases covers the rejection paths:
 // missing `[`, missing `]`, missing `:`, leading-space cap.
 func TestRefDefBracketBytesEdgeCases(t *testing.T) {
@@ -200,7 +172,7 @@ func TestRefDefBracketBytesEdgeCases(t *testing.T) {
 		{"    [over]: x", nil}, // 4 leading spaces is over the limit
 	}
 	for _, tc := range cases {
-		got := rename.RefDefBracketBytes([]byte(tc.row))
+		got := refactor.RefDefBracketBytes([]byte(tc.row))
 		assert.Equal(t, tc.want, got, "row=%q", tc.row)
 	}
 }
@@ -308,9 +280,8 @@ func TestServerRenameSameNormalizedNameStillEmits(t *testing.T) {
 }
 
 // TestPrepareRenameSetextHeading exercises headingPrepareRange's
-// setext branch. The text line lacks `#` markers so
-// atxHeadingTextByteRange returns false and the helper falls back
-// to trimmedRange.
+// setext branch. The text line lacks `#` markers, so
+// refactor.HeadingTextRange falls back to the trimmed full line.
 func TestPrepareRenameSetextHeading(t *testing.T) {
 	t.Parallel()
 	src := "Top\n===\n\nSetup\n-----\n\nbody\n"
@@ -605,13 +576,11 @@ func TestBracketPairsStrayClosingBracket(t *testing.T) {
 // rather than producing a phantom edit. This drives the
 // `if !ok { continue }` arm that the rename's natural flow
 // rarely reaches.
-// TestRenameLinkRefSkipsEmptyTextReference verifies that an
-// empty-text reference link `[][docs]` doesn't panic the
-// rename. linkTextBounds returns (-1, -1) for these — without
-// the labelBoundsInBody guard, indexing body[-1] would crash.
-// The use is silently skipped; the def + other uses still
-// rewrite cleanly.
-func TestRenameLinkRefSkipsEmptyTextReference(t *testing.T) {
+// TestRenameLinkRefRewritesEmptyTextReference verifies that an
+// empty-text reference link `[][docs]` is rewritten along with
+// the def and the other use: linkTextBounds anchors it on the
+// link's recorded `[` position, so all three labels change.
+func TestRenameLinkRefRewritesEmptyTextReference(t *testing.T) {
 	t.Parallel()
 	src := "# T\n\nSee [][docs] and [other][docs].\n\n[docs]: https://x\n"
 	h, _, rootURI := rootedHarness(t, map[string]string{"a.md": src})
@@ -629,7 +598,7 @@ func TestRenameLinkRefSkipsEmptyTextReference(t *testing.T) {
 	var edit workspaceEdit
 	require.NoError(t, json.Unmarshal(raw, &edit))
 	require.Contains(t, edit.Changes, uri)
-	require.NotEmpty(t, edit.Changes[uri])
+	require.Len(t, edit.Changes[uri], 3)
 }
 
 // TestRenameHeadingRewritesAngleBracketRefDef covers
@@ -958,19 +927,6 @@ func keys(m map[string][]textEdit) []string {
 		out = append(out, k)
 	}
 	return out
-}
-
-// TestTrimmedRangeStripsLeadingAndTrailing exercises the
-// trimmedRange helper directly. The setext heading rename path
-// only invokes it on text without leading whitespace, so the
-// trim loops need direct coverage to participate.
-func TestTrimmedRangeStripsLeadingAndTrailing(t *testing.T) {
-	t.Parallel()
-	start, end := trimmedRange([]byte("  text\t"))
-	assert.Equal(t, 2, start)
-	assert.Equal(t, 6, end)
-	start, end = trimmedRange([]byte("   "))
-	assert.Equal(t, start, end)
 }
 
 // TestMatchLeadingPairAdjacentNoLabelMatch covers the return-false

@@ -1190,7 +1190,12 @@ func parseSortInt(entry fileEntry, key string) (int64, error) {
 	return strconv.ParseInt(strings.TrimSpace(sortValue(entry, key)), 10, 64)
 }
 
-// sortValue returns the sort value for a file entry given a key.
+// sortValue returns the sort value for a file entry given a key. A
+// front-matter key resolves through ResolveSortKey, not the Stringify
+// form the row renders: a date or timestamp, quoted or not, then
+// orders by the instant it names, whatever form, offset or precision
+// it was written with. Its key holds no letter, so sortEntries'
+// case-folding leaves it unchanged.
 func sortValue(entry fileEntry, key string) string {
 	switch key {
 	case "path":
@@ -1202,7 +1207,7 @@ func sortValue(entry fileEntry, key string) string {
 		if path == nil {
 			return "" // validated at directive parse time
 		}
-		val, err := fieldinterp.ResolvePath(entry.fields, path)
+		val, err := fieldinterp.ResolveSortKey(entry.fields, path)
 		if err != nil {
 			return ""
 		}
@@ -1274,15 +1279,10 @@ func readFrontMatter(fsys fs.FS, path string, maxBytes int64) (map[string]any, e
 		return nil, nil
 	}
 
-	// Extract the YAML between --- delimiters (byte-slice to avoid a
-	// string allocation on the hot cross-file path).
-	delim := []byte("---\n")
-	body := bytes.TrimPrefix(prefix, delim)
-	idx := bytes.Index(body, delim)
-	if idx < 0 {
-		return nil, nil
-	}
-	yamlBody := body[:idx]
+	// Extract the YAML between the --- fences. The closing fence is
+	// trimmed, not searched for, so a "---" line inside a block
+	// scalar does not cut the YAML short.
+	yamlBody := lint.FrontMatterYAML(prefix)
 
 	// Fast path: avoid the yaml.v3 parser for files whose front matter
 	// contains only flat key: scalar pairs (common for docs with a single

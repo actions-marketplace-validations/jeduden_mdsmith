@@ -20,6 +20,7 @@ row: "- [{title}]({filename})"
 - [Architecture audit log archive](architecture-audit-archive.md)
 - [Architecture audit log archive (2)](architecture-audit-archive-2.md)
 - [Architecture audit log archive (3)](architecture-audit-archive-3.md)
+- [Architecture audit log archive (4)](architecture-audit-archive-4.md)
 - [Architecture principles](architecture/index.md)
 - [Coverage Gate](coverage.md)
 - [Design system](design-system.md)
@@ -29,6 +30,7 @@ row: "- [{title}]({filename})"
 - [PGO and the uncommitted profile](pgo-profile.md)
 - [PR Fixup Workflow](pr-fixup-workflow.md)
 - [Public Markdown Library](markdown-library.md)
+- [Release Candidates](release-candidates.md)
 - [Release Pipeline](release.md)
 - [Release Tooling Architecture](release-tooling.md)
 - [Secret Rotations](secret-rotations.md)
@@ -123,6 +125,36 @@ When adding or changing a rule, add both:
    frontmatter specifying expected diagnostics.
    Discovered automatically by
    `internal/integration/rules_test.go`.
+
+A Go test that needs a real process or pipe cannot
+run under `GOOS=js GOARCH=wasm`. Put it in a file tagged
+`//go:build unix || windows || plan9` (for
+`internal/build`, a `*_proc_test.go` file), so
+`GOOS=plan9 GOARCH=amd64 go vet ./...` still
+type-checks it. CI runs the whole
+`internal/build` package under Node with
+`mdsmith-release test-js-wasm --all --require-js-only
+./internal/build`, so an untagged one fails the build
+when it fails there.
+CI cannot see a test that passes there only because
+its process never started, so tag that one too.
+
+Plan9 has only `rc`, not `sh`, and Windows has
+neither. In `internal/build`, a test that runs an
+`sh` script or a recipe with POSIX tools must first
+call `skipWithoutPOSIXTools`. It skips on plan9 and
+on Windows. Call `skipOnPlan9` only in a test with
+its own Windows branch.
+
+`TestProcTestFilesCoverPlan9` fails when a spawn
+test file in `internal/build`, `internal/release`, or
+`cmd/mdsmith-release` drops the `plan9` tag. It also
+fails when a test in a file that builds on plan9 but
+not on js reaches `sh` before a top-level plan9
+skip. Reaching it includes a `"sh"` or `"/bin/sh"`
+string or a helper that holds one. A skip is a skip
+helper, or an `if` or `switch` on `runtime.GOOS`
+that calls `t.Skip` for `"plan9"`.
 
 ## Config Merge Semantics
 

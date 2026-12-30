@@ -2,10 +2,12 @@ package fix
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 
@@ -53,6 +55,12 @@ type Fixer struct {
 	// leaves this nil and continues to derive dirFS from each file's
 	// absolute path.
 	SourceFS fs.FS
+	// RootFS, when non-nil, is a view of RootDir the caller owns and
+	// lends: a file below RootDir borrows it as lint.File.RootFS instead
+	// of opening a root of its own, and the fix never closes it. It
+	// mirrors engine.Runner.RootFS, so a Session's Fix reuses the root
+	// its Checks already hold. With none, the fix opens and closes one.
+	RootFS fs.FS
 
 	// WriteFile, when non-nil, replaces atomicWriteFile for the
 	// final on-disk write step. Tests inject an error-returning
@@ -148,20 +156,17 @@ func (f *Fixer) categoryLookup() func(string) string {
 // building and memoizing it on first use. Reusing a configured rule
 // across files and across fixFile's own call sites is safe for the same
 // reason checker.CheckConfiguredRules' doc comment gives: a rule's
-// Check/Fix holds no state between calls.
+// Check/Fix holds no state that outlives one file, and the one kind that
+// keeps per-file state (rule.FileResetter) is both reset at every file
+// boundary and cloned per configured list, so this Fixer's instances are
+// its own. One Fixer is still single-goroutine: fixFile runs its files
+// sequentially.
 func (f *Fixer) configuredFor(key string, effective map[string]config.RuleCfg) fixerConfigured {
 	if fc, ok := f.confCache[key]; ok {
 		return fc
 	}
 	all, errs := checker.ConfigureEnabledRules(f.Rules, effective)
-	fixable := make([]rule.FixableRule, 0, len(all))
-	for _, rl := range all {
-		if fr, ok := rl.(rule.FixableRule); ok {
-			fixable = append(fixable, fr)
-		}
-	}
-	sort.Slice(fixable, func(i, j int) bool { return fixable[i].ID() < fixable[j].ID() })
-	fc := fixerConfigured{all: all, fixable: fixable, errs: errs}
+	fc := fixerConfigured{all: all, fixable: fixableSubset(all), errs: errs}
 	if f.confCache == nil {
 		f.confCache = make(map[string]fixerConfigured)
 	}
@@ -345,7 +350,7 @@ func (f *Fixer) fixOnce(paths []string) *Result {
 			continue
 		}
 		res.FilesChecked++
-		f.log().Printf("file: %s", path)
+		f.logFile(path)
 		beforeDiags, remainingDiags, modified, bytesChanged, errs := f.fixFile(path)
 		allBefore = append(allBefore, beforeDiags...)
 		allAfter = append(allAfter, remainingDiags...)
@@ -361,16 +366,7 @@ func (f *Fixer) fixOnce(paths []string) *Result {
 	res.Failures = len(lint.DedupeDiagnostics(allBefore))
 
 	res.Diagnostics = lint.DedupeDiagnostics(res.Diagnostics)
-	sort.Slice(res.Diagnostics, func(i, j int) bool {
-		di, dj := res.Diagnostics[i], res.Diagnostics[j]
-		if di.File != dj.File {
-			return di.File < dj.File
-		}
-		if di.Line != dj.Line {
-			return di.Line < dj.Line
-		}
-		return di.Column < dj.Column
-	})
+	sortDiagnostics(res.Diagnostics)
 
 	if f.DryRun {
 		res.WouldFixFiles, res.WouldFix = computeWouldFixAggregated(
@@ -387,8 +383,6 @@ func (f *Fixer) fixOnce(paths []string) *Result {
 func (f *Fixer) fixFile(path string) (
 	[]lint.Diagnostic, []lint.Diagnostic, string, bool, []error,
 ) {
-	var errs []error
-
 	source, err := bytelimit.ReadFileLimited(path, f.MaxInputBytes)
 	if err != nil {
 		return nil, nil, "", false, []error{fmt.Errorf("reading %q: %w", path, err)}
@@ -399,10 +393,12 @@ func (f *Fixer) fixFile(path string) (
 		return nil, nil, "", false, []error{fmt.Errorf("stat %q: %w", path, err)}
 	}
 
-	lf, dirFS, fmKinds, fmFields, prepErr := f.prepareFile(path, source)
+	pf, prepErr := f.prepareFile(path, source)
 	if prepErr != nil {
 		return nil, nil, "", false, []error{prepErr}
 	}
+	defer pf.release()
+	lf, dirFS, fmKinds, fmFields := pf.lf, pf.dirFS, pf.kinds, pf.fields
 
 	effective, key := f.effectiveCachedForFix(path, fmKinds, fmFields)
 
@@ -413,7 +409,9 @@ func (f *Fixer) fixFile(path string) (
 	foreignDiags := foreignregion.Apply(lf, f.Config, path)
 	beforeDiags := checker.CheckConfiguredRules(lf, fc.all, false, 1)
 	beforeDiags = append(beforeDiags, foreignDiags...)
-	errs = append(errs, fc.errs...)
+	// A copy: fc.errs is cached per config key, so appending to it
+	// in place would leak this file's errors into the next file's.
+	errs := append([]error(nil), fc.errs...)
 
 	current := f.applyFixPasses(path, lf.Source, fc.fixable, lf, dirFS, &errs)
 	// Undo any fixer edit that landed inside a declared foreign region —
@@ -578,9 +576,7 @@ func computeWouldFix(
 	if total == 0 && !bytesChanged {
 		return nil
 	}
-	sort.Slice(rules, func(i, j int) bool {
-		return rules[i].RuleID < rules[j].RuleID
-	})
+	sortRuleFixCounts(rules)
 	return &WouldFixFile{Path: path, Count: total, Rules: rules}
 }
 
@@ -655,7 +651,7 @@ func (f *Fixer) applyFixPasses(
 	const maxPasses = 10
 	current := source
 	for pass := 0; pass < maxPasses; pass++ {
-		f.log().Printf("fix: pass %d on %s", pass+1, path)
+		f.logPass(pass+1, path)
 		before := current
 		var parsedFile *lint.File
 		for _, fr := range fixable {
@@ -675,7 +671,7 @@ func (f *Fixer) applyFixPasses(
 			parsedFile = nil
 		}
 		if bytes.Equal(before, current) {
-			f.log().Printf("fix: %s stable after %d passes", path, pass+1)
+			f.logStable(path, pass+1)
 			break
 		}
 	}
@@ -714,7 +710,7 @@ func (f *Fixer) parsedFileForPass(
 // false (internal/log.Logger.Printf), so nothing ever mutates this
 // instance; sharing it instead of allocating a fresh &vlog.Logger{}
 // on every call avoids one allocation per file per fix pass (log runs
-// via f.log().Printf in Fix's per-file, per-pass loop). Mirrors
+// via logFile/logPass in Fix's per-file, per-pass loop). Mirrors
 // internal/engine's identical (*Runner).log fix.
 var disabledFixerLogger = &vlog.Logger{}
 
@@ -725,6 +721,28 @@ func (f *Fixer) log() *vlog.Logger {
 		return f.Logger
 	}
 	return disabledFixerLogger
+}
+
+// logFile, logPass and logStable guard the per-file and per-pass log
+// lines on Enabled at the call site. Logger.Printf takes ...any, so
+// without the guard each call boxes its arguments (an allocation) even
+// when -v is off.
+func (f *Fixer) logFile(path string) {
+	if l := f.log(); l.Enabled {
+		l.Printf("file: %s", path)
+	}
+}
+
+func (f *Fixer) logPass(pass int, path string) {
+	if l := f.log(); l.Enabled {
+		l.Printf("fix: pass %d on %s", pass, path)
+	}
+}
+
+func (f *Fixer) logStable(path string, passes int) {
+	if l := f.log(); l.Enabled {
+		l.Printf("fix: %s stable after %d passes", path, passes)
+	}
 }
 
 // logRules logs each enabled fixable rule in the effective config.
@@ -742,36 +760,73 @@ func (f *Fixer) logRules(effective map[string]config.RuleCfg) {
 	}
 }
 
+// preparedFile is prepareFile's result: the parsed file, its dirFS, the
+// validated front-matter kinds, the full FM mapping (for the
+// kind-assignment `fields-present:` selector), and release, which
+// closes the roots wireFileFS opened for the file once its fix ends.
+type preparedFile struct {
+	lf      *lint.File
+	dirFS   fs.FS
+	kinds   []string
+	fields  map[string]any
+	release func()
+}
+
 // prepareFile parses a lint.File from source, configures its FS/RootDir,
-// and resolves the file's front-matter kinds and full FM mapping. Returns
-// the file, its dirFS, the validated kind list, the FM mapping (for the
-// kind-assignment `fields-present:` selector), and any error.
-func (f *Fixer) prepareFile(path string, source []byte) (*lint.File, fs.FS, []string, map[string]any, error) {
+// and resolves the file's front-matter kinds and full FM mapping. On
+// success the caller defers the result's release.
+func (f *Fixer) prepareFile(path string, source []byte) (preparedFile, error) {
 	lf, err := lint.NewFileFromSource(path, source, f.StripFrontMatter)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("parsing %q: %w", path, err)
+		return preparedFile{}, fmt.Errorf("parsing %q: %w", path, err)
 	}
 	lf.MaxInputBytes = f.MaxInputBytes
 	lf.DryRun = f.DryRun
+	kinds, err := lint.ParseFrontMatterKinds(lf.FrontMatter)
+	if err != nil {
+		return preparedFile{}, fmt.Errorf("parsing front-matter kinds in %q: %w", path, err)
+	}
+	if err := config.ValidateFrontMatterKinds(f.Config, path, kinds); err != nil {
+		return preparedFile{}, err
+	}
+	fields, err := parseFieldsForSelector(f.Config, path, lf.FrontMatter)
+	if err != nil {
+		return preparedFile{}, err
+	}
+	dirFS, release := f.wireFileFS(lf, path)
+	return preparedFile{lf: lf, dirFS: dirFS, kinds: kinds, fields: fields, release: release}, nil
+}
+
+// wireFileFS sets lf's FS, RootFS/RootDir, and gitignore hook and returns
+// its FS plus a release that closes exactly the roots it opened: its own
+// directory unless the caller lent SourceFS, and the project root for a
+// file below RootDir unless the caller lent RootFS. A lent SourceFS or
+// RootFS stays open for its owner. It runs after prepareFile's last
+// error return, so no failed prepare holds a root.
+func (f *Fixer) wireFileFS(lf *lint.File, path string) (fs.FS, func()) {
 	dir := filepath.Dir(path)
-	var dirFS fs.FS
+	var ownFS, ownRoot fs.FS
 	if f.SourceFS != nil {
 		// In-memory callers (LSP) supply an explicit FS rooted at the
 		// document's real on-disk directory; the path itself can be
 		// workspace-relative for config glob matching.
-		dirFS = f.SourceFS
+		lf.FS = f.SourceFS
 	} else {
-		dirFS = lint.OpenRootFS(dir)
+		lf.FS = lint.OpenRootFS(dir)
+		ownFS = lf.FS
 	}
-	lf.FS = dirFS
 	gitignoreDir := dir
 	if f.RootDir != "" {
-		if dir == f.RootDir {
+		lf.RootDir = f.RootDir
+		switch {
+		case dir == f.RootDir:
 			// Reuse the already-opened FS; avoid a second os.OpenRoot for the same dir.
-			lf.RootDir = f.RootDir
 			lf.RootFS = lf.FS
-		} else {
+		case f.RootFS != nil:
+			lf.RootFS = f.RootFS
+		default:
 			lf.SetRootDir(f.RootDir)
+			ownRoot = lf.RootFS
 		}
 		gitignoreDir = f.RootDir
 	}
@@ -779,18 +834,10 @@ func (f *Fixer) prepareFile(path string, source []byte) (*lint.File, fs.FS, []st
 	lf.GitignoreFunc = func() *gitignore.Matcher {
 		return f.cachedGitignore(gd)
 	}
-	kinds, err := lint.ParseFrontMatterKinds(lf.FrontMatter)
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("parsing front-matter kinds in %q: %w", path, err)
+	return lf.FS, func() {
+		lint.CloseFS(ownFS)
+		lint.CloseFS(ownRoot)
 	}
-	if err := config.ValidateFrontMatterKinds(f.Config, path, kinds); err != nil {
-		return nil, nil, nil, nil, err
-	}
-	fields, err := parseFieldsForSelector(f.Config, path, lf.FrontMatter)
-	if err != nil {
-		return nil, nil, nil, nil, err
-	}
-	return lf, dirFS, kinds, fields, nil
 }
 
 // parseFieldsForSelector decodes the full front-matter mapping only when
@@ -882,29 +929,63 @@ func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
 }
 
 // fixableRules returns enabled rules that implement FixableRule, sorted by ID.
-// If a rule implements Configurable and has settings, it is cloned and
-// configured before being returned.
+// Rules are configured through checker.ConfigureEnabledRules: a rule with
+// settings is cloned and configured, and a rule keeping per-file state
+// (rule.FileResetter) gets its own clone, so concurrent
+// pkg/mdsmith.Session Fix and FixRule calls (a Session is documented
+// safe for concurrent use) never share that state.
 func (f *Fixer) fixableRules(effective map[string]config.RuleCfg) ([]rule.FixableRule, []error) {
-	fixable := make([]rule.FixableRule, 0, len(f.Rules))
-	errs := make([]error, 0, len(f.Rules))
-	for _, rl := range f.Rules {
-		cfg, ok := effective[rl.Name()]
-		if !ok || !cfg.Enabled {
-			continue
-		}
+	configured, errs := checker.ConfigureEnabledRules(f.Rules, effective)
+	return fixableSubset(configured), errs
+}
 
-		configured, err := checker.ConfigureRule(rl, cfg)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-
-		if fr, ok := configured.(rule.FixableRule); ok {
+// fixableSubset returns the rules in configured that implement
+// FixableRule, sorted by ID. Shared by fixableRules and configuredFor so
+// both fix paths filter and order the configured list the same way.
+func fixableSubset(configured []rule.Rule) []rule.FixableRule {
+	fixable := make([]rule.FixableRule, 0, len(configured))
+	for _, rl := range configured {
+		if fr, ok := rl.(rule.FixableRule); ok {
 			fixable = append(fixable, fr)
 		}
 	}
-	sort.Slice(fixable, func(i, j int) bool {
-		return fixable[i].ID() < fixable[j].ID()
+	sortFixableRulesByID(fixable)
+	return fixable
+}
+
+// sortFixableRulesByID orders a []rule.FixableRule by ID in place.
+// slices.SortFunc compares the concrete rule.FixableRule interface
+// values directly, unlike sort.Slice, which drives reflect.Swapper
+// under the hood — see docs/development/high-performance-go.md's
+// "reflect in hot paths" anti-pattern.
+func sortFixableRulesByID(fixable []rule.FixableRule) {
+	slices.SortFunc(fixable, func(a, b rule.FixableRule) int {
+		return cmp.Compare(a.ID(), b.ID())
 	})
-	return fixable, errs
+}
+
+// sortDiagnostics orders diags by file, then line, then column, in
+// place. slices.SortFunc compares the concrete lint.Diagnostic values
+// directly, unlike sort.Slice, which drives reflect.Swapper under the
+// hood — see docs/development/high-performance-go.md's "reflect in
+// hot paths" anti-pattern.
+func sortDiagnostics(diags []lint.Diagnostic) {
+	slices.SortFunc(diags, func(a, b lint.Diagnostic) int {
+		return cmp.Or(
+			cmp.Compare(a.File, b.File),
+			cmp.Compare(a.Line, b.Line),
+			cmp.Compare(a.Column, b.Column),
+		)
+	})
+}
+
+// sortRuleFixCounts orders rules by RuleID in place. slices.SortFunc
+// compares the concrete RuleFixCount values directly, unlike
+// sort.Slice, which drives reflect.Swapper under the hood — see
+// docs/development/high-performance-go.md's "reflect in hot paths"
+// anti-pattern.
+func sortRuleFixCounts(rules []RuleFixCount) {
+	slices.SortFunc(rules, func(a, b RuleFixCount) int {
+		return cmp.Compare(a.RuleID, b.RuleID)
+	})
 }
